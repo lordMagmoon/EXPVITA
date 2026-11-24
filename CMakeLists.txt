@@ -42,6 +42,13 @@ file(GLOB NET_SOURCES  source/net/*.cpp)
 file(GLOB APP_SOURCES  source/app/*.cpp)
 file(GLOB UI_SOURCES   source/ui/*.cpp)
 
+# vita-elf-create writes a few KB of module tables right after the code,
+# and the linker starts the data on the next 64 KB boundary: when the code
+# ends just short of one, packaging fails ("Cannot allocate N bytes for SCE
+# data at end of segment 0"). VitaSDK's link script reserves room when
+# __sce_headroom is set.
+set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--defsym,__sce_headroom=0x8000")
+
 add_executable(${PROJECT_NAME}
   source/vita/main.cpp
   source/platform/platform_vita.cpp
