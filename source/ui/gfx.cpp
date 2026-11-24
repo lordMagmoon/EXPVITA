@@ -304,7 +304,7 @@ void Gfx::outline(float x, float y, float w, float h, float radius, float thickn
 void Gfx::glow(float x, float y, float w, float h, float radius, Color color,
                float spread)
 {
-    const int layers = 7;
+    const int layers = 5;
     for (int i = layers; i >= 1; --i) {
         const float grow = spread * i / layers;
         const float strength = (1.0f - float(i) / (layers + 1));
@@ -373,7 +373,7 @@ Gfx::Text *Gfx::render(const std::string &value, Font style)
     return &(texts_[id] = text);
 }
 
-int Gfx::textWidth(const std::string &value, Font style)
+int Gfx::measure(const std::string &value, Font style)
 {
     TTF_Font *opened = font(style);
     int w = 0, h = 0;
@@ -382,6 +382,22 @@ int Gfx::textWidth(const std::string &value, Font style)
         return 0;
     }
     return w;
+}
+
+int Gfx::textWidth(const std::string &value, Font style)
+{
+    if (value.empty()) {
+        return 0;
+    }
+    const std::string id = std::to_string(key(style)) + '|' + value;
+    const auto found = widths_.find(id);
+    if (found != widths_.end()) {
+        return found->second;
+    }
+    if (widths_.size() > 4000) {
+        widths_.clear();
+    }
+    return widths_[id] = measure(value, style);
 }
 
 int Gfx::lineHeight(Font style)
@@ -395,6 +411,15 @@ std::string Gfx::fit(const std::string &value, Font style, int maxWidth)
     if (maxWidth <= 0 || textWidth(value, style) <= maxWidth) {
         return value;
     }
+    const std::string id =
+        std::to_string(key(style)) + '|' + std::to_string(maxWidth) + '|' + value;
+    const auto known = fits_.find(id);
+    if (known != fits_.end()) {
+        return known->second;
+    }
+    if (fits_.size() > 1000) {
+        fits_.clear();
+    }
     const std::string dots = "\xE2\x80\xA6"; // …
     std::string cut = value;
     while (!cut.empty() && textWidth(cut + dots, style) > maxWidth) {
@@ -405,11 +430,20 @@ std::string Gfx::fit(const std::string &value, Font style, int maxWidth)
         }
         cut.erase(end);
     }
-    return cut + dots;
+    return fits_[id] = cut + dots;
 }
 
 std::vector<std::string> Gfx::wrap(const std::string &value, Font style, int maxWidth)
 {
+    const std::string id =
+        std::to_string(key(style)) + '|' + std::to_string(maxWidth) + '|' + value;
+    const auto known = wraps_.find(id);
+    if (known != wraps_.end()) {
+        return known->second;
+    }
+    if (wraps_.size() > 500) {
+        wraps_.clear();
+    }
     std::vector<std::string> lines;
     size_t start = 0;
     while (start <= value.size()) {
@@ -456,7 +490,7 @@ std::vector<std::string> Gfx::wrap(const std::string &value, Font style, int max
         }
         start = newline + 1;
     }
-    return lines;
+    return wraps_[id] = lines;
 }
 
 int Gfx::paragraph(const std::string &value, float x, float y, Font style, Color color,

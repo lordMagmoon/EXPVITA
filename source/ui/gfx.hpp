@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <map>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -108,6 +109,12 @@ private:
     std::map<std::string, Text> texts_;
     std::map<std::string, Picture> pictures_;
     std::map<int, SDL_Texture *> rings_;
+    // Measuring text is slow on the Vita: widths, cut lines and wrapped
+    // paragraphs are worked out once and kept.
+    std::unordered_map<std::string, int> widths_;
+    std::unordered_map<std::string, std::string> fits_;
+    std::unordered_map<std::string, std::vector<std::string>> wraps_;
+    int measure(const std::string &value, Font font);
     unsigned frame_ = 0;
 
     std::string qrText_;

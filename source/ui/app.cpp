@@ -18,6 +18,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
+#include <unistd.h>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -481,7 +483,10 @@ struct App::State {
     Input input;
     Settings settings;
     double now = 0;
+    double dt = 1.0 / 60;
     bool quit = false;
+    Screen lastScreen = Screen::Home;
+    bool vpksScanned = false;
 
     Screen screen = Screen::Home;
     int homeFocus = 0;
@@ -511,6 +516,7 @@ struct App::State {
     std::map<std::string, std::string> vpkError;
     double focusSince = 0;
     std::string focusedPath;
+    std::map<std::string, int64_t> modifiedCache;
 
     // Downloads
     int downloadTab = 0; // 0 queue, 1 history
@@ -541,7 +547,10 @@ struct App::State {
     {
         settings.load();
         settings.applyLanguage();
+        startInspector();
     }
+
+    ~State() { stopInspector(); }
 
     // ------------------------------------------------------------ actions
 
@@ -689,13 +698,19 @@ struct App::State {
         return cwd.empty() ? parts[index].path : join(cwd, entries[index].name);
     }
 
-    void reload(const std::string &focusName = "")
+    void reload(const std::string &focusName = "", bool refreshParts = false)
     {
-        parts = platform::partitions();
+        modifiedCache.clear();
+        // The partitions take a look at every device: only at the top, the
+        // first time, or after something changed their space.
+        if (cwd.empty() || parts.empty() || refreshParts) {
+            parts = platform::partitions();
+        }
         entries.clear();
         if (!cwd.empty()) {
             bool ok = false;
-            entries = fs::listEntries(cwd, &ok, settings.showHidden, true);
+            entries = fs::listEntries(cwd, &ok, settings.showHidden,
+                                     settings.sort == static_cast<int>(fs::SortOrder::Date));
             if (!ok) {
                 say(L("This folder could not be opened.", "Esta pasta não pôde ser aberta."),
                     false);
@@ -871,7 +886,7 @@ struct App::State {
                 } else {
                     tell(L("Not finished", "Não concluído"), job.message, false);
                 }
-                reload();
+                reload("", true);
             });
     }
 
@@ -924,7 +939,7 @@ struct App::State {
                         } else {
                             tell(L("Not finished", "Não concluído"), job.message, false);
                         }
-                        reload();
+                        reload("", true);
                     });
             },
             "trash", pal::Bad);
@@ -1132,19 +1147,116 @@ struct App::State {
         }
     }
 
-    void inspectIfDue()
-    {
-        if (focusedPath.empty() || !isVpk(focusedPath) || now - focusSince < 0.35 ||
-            vpkInfo.count(focusedPath) || vpkError.count(focusedPath)) {
-            return;
-        }
+    // VPKs are read on a thread of their own, so moving the focus over them
+    // never waits for the memory card.
+    struct Inspected {
         vpk::Info info;
         std::string error;
-        if (vpk::inspect(focusedPath, platform::dataFolder() + "/scratch", info, error)) {
-            vpkInfo[focusedPath] = info;
-        } else {
-            vpkError[focusedPath] = error;
+        bool ok = false;
+        bool installed = false;
+    };
+    std::mutex inspectMutex;
+    std::deque<std::string> inspectQueue;
+    std::vector<std::pair<std::string, Inspected>> inspectDone;
+    std::set<std::string> inspectPending;
+    std::map<std::string, bool> installedCache;
+    pthread_t inspectThread{};
+    bool inspectRunning = false;
+    std::atomic<bool> inspectStop{false};
+
+    static void *inspectLoop(void *self)
+    {
+        State &state = *static_cast<State *>(self);
+        while (!state.inspectStop) {
+            bool scan = false;
+            {
+                std::lock_guard<std::mutex> lock(state.inspectMutex);
+                scan = state.vpkScanRequested;
+                state.vpkScanRequested = false;
+            }
+            if (scan) {
+                std::vector<FoundVpk> list = searchVpks();
+                std::lock_guard<std::mutex> lock(state.inspectMutex);
+                state.vpkScanResult.swap(list);
+                state.vpkScanReady = true;
+                continue;
+            }
+            std::string path;
+            {
+                std::lock_guard<std::mutex> lock(state.inspectMutex);
+                if (!state.inspectQueue.empty()) {
+                    path = state.inspectQueue.front();
+                    state.inspectQueue.pop_front();
+                }
+            }
+            if (path.empty()) {
+                usleep(15 * 1000);
+                continue;
+            }
+            Inspected result;
+            result.ok = vpk::inspect(path, platform::dataFolder() + "/scratch", result.info,
+                                     result.error);
+            if (result.ok) {
+                result.installed = platform::appInstalled(result.info.titleId);
+            }
+            std::lock_guard<std::mutex> lock(state.inspectMutex);
+            state.inspectDone.emplace_back(path, result);
         }
+        return nullptr;
+    }
+
+    void startInspector()
+    {
+        pthread_attr_t attributes;
+        pthread_attr_init(&attributes);
+        pthread_attr_setstacksize(&attributes, 256 * 1024);
+        inspectRunning = pthread_create(&inspectThread, &attributes, inspectLoop, this) == 0;
+        pthread_attr_destroy(&attributes);
+    }
+
+    void stopInspector()
+    {
+        if (inspectRunning) {
+            inspectStop = true;
+            pthread_join(inspectThread, nullptr);
+            inspectRunning = false;
+        }
+    }
+
+    void takeInspected()
+    {
+        std::lock_guard<std::mutex> lock(inspectMutex);
+        for (auto &done : inspectDone) {
+            inspectPending.erase(done.first);
+            if (done.second.ok) {
+                vpkInfo[done.first] = done.second.info;
+                installedCache[done.second.info.titleId] = done.second.installed;
+            } else {
+                vpkError[done.first] = done.second.error;
+            }
+        }
+        inspectDone.clear();
+    }
+
+    void inspectIfDue()
+    {
+        if (focusedPath.empty() || !isVpk(focusedPath) || now - focusSince < 0.15 ||
+            vpkInfo.count(focusedPath) || vpkError.count(focusedPath) ||
+            inspectPending.count(focusedPath)) {
+            return;
+        }
+        inspectPending.insert(focusedPath);
+        std::lock_guard<std::mutex> lock(inspectMutex);
+        inspectQueue.push_back(focusedPath);
+    }
+
+    bool installedNow(const std::string &titleId)
+    {
+        const auto found = installedCache.find(titleId);
+        if (found != installedCache.end()) {
+            return found->second;
+        }
+        return installedCache[titleId] = platform::appInstalled(titleId);
     }
 
     std::string pkgFolder() const { return join(platform::mainRoot(), "data/pkg"); }
@@ -1153,11 +1265,15 @@ struct App::State {
     {
         vpk::Info info;
         std::string error;
-        if (!vpk::inspect(path, platform::dataFolder() + "/scratch", info, error)) {
-            tell(L("Not a Vita app", "Não é um app de Vita"), error, false);
+        const auto cached = vpkInfo.find(path);
+        if (cached != vpkInfo.end()) {
+            info = cached->second;
+        } else if (!vpk::inspect(path, platform::dataFolder() + "/scratch", info, error)) {
+            tell(L("Not a Vita app", "Não é um app de Vita"), translated(error), false);
             return;
+        } else {
+            vpkInfo[path] = info;
         }
-        vpkInfo[path] = info;
         std::string body = info.title + "\n" + info.titleId + "  ·  " +
                            L("version ", "versão ") + info.version + "  ·  " +
                            sizeText(info.unpackedSize);
@@ -1199,6 +1315,7 @@ struct App::State {
                             tell(L("Not installed", "Não instalado"), translated(job.message), false);
                             return;
                         }
+                        installedCache[installed->titleId] = true;
                         ask(L("Installed", "Instalado"),
                             "\"" + installed->title + "\"" +
                                 L(" is on the LiveArea. Delete the VPK file to free space?",
@@ -1221,9 +1338,16 @@ struct App::State {
             warn ? "triangle-exclamation-point" : "package", warn ? pal::Warn : pal::Accent);
     }
 
-    void findVpks()
+    // The search for VPKs lists a few folders on every partition: done on the
+    // inspector's thread, and the list swapped in when it is ready.
+    bool vpkScanRequested = false;
+    bool vpkScanning = false;
+    std::vector<FoundVpk> vpkScanResult;
+    bool vpkScanReady = false;
+
+    static std::vector<FoundVpk> searchVpks()
     {
-        found.clear();
+        std::vector<FoundVpk> list;
         std::vector<std::string> folders;
         for (const platform::Partition &part : platform::partitions()) {
             if (readOnlyPath(part.name)) {
@@ -1240,10 +1364,34 @@ struct App::State {
             for (const fs::Entry &e : fs::listEntries(folder, &ok, false, false)) {
                 const std::string path = join(folder, e.name);
                 if (!e.folder && isVpk(e.name) && seen.insert(path).second) {
-                    found.push_back({path, e.size > 0 ? static_cast<uint64_t>(e.size) : 0});
+                    list.push_back({path, e.size > 0 ? static_cast<uint64_t>(e.size) : 0});
                 }
             }
         }
+        return list;
+    }
+
+    void findVpks()
+    {
+        vpksScanned = true;
+        if (vpkScanning) {
+            return;
+        }
+        vpkScanning = true;
+        std::lock_guard<std::mutex> lock(inspectMutex);
+        vpkScanRequested = true;
+    }
+
+    void takeVpkScan()
+    {
+        std::lock_guard<std::mutex> lock(inspectMutex);
+        if (!vpkScanReady) {
+            return;
+        }
+        found.swap(vpkScanResult);
+        vpkScanResult.clear();
+        vpkScanReady = false;
+        vpkScanning = false;
         installFocus = std::min(installFocus, std::max(0, static_cast<int>(found.size()) - 1));
     }
 
@@ -1427,7 +1575,7 @@ struct App::State {
     {
         const float target = std::max(0.0f, std::min(focus * RowHeight - h / 2 + RowHeight / 2,
                                                        count * RowHeight - h));
-        scroll = approach(scroll, std::max(0.0f, target), 1.0 / 60);
+        scroll = approach(scroll, std::max(0.0f, target), dt);
         SDL_Rect clip{static_cast<int>(x - 14), static_cast<int>(y - 2),
                       static_cast<int>(w + 28), static_cast<int>(h + 4)};
         SDL_RenderSetClipRect(g.renderer(), &clip);
@@ -1502,7 +1650,7 @@ struct App::State {
         float x = 40;
         const float rowY = 78;
         for (int i = 0; i < TileCount; ++i) {
-            homeAnim[i] = approach(homeAnim[i], i == homeFocus ? 1.0f : 0.0f, 1.0 / 60, 14);
+            homeAnim[i] = approach(homeAnim[i], i == homeFocus ? 1.0f : 0.0f, dt, 14);
             const float size = small + (big - small) * homeAnim[i];
             const float ty = rowY + (big - size) / 2;
             if (i == homeFocus) {
@@ -1604,7 +1752,7 @@ struct App::State {
             break;
         }
         case Screen::Install: {
-            if (found.empty()) {
+            if (!vpksScanned) {
                 findVpks();
             }
             g.text(std::to_string(found.size()), x, y - 6, Huge, pal::Text);
@@ -1815,7 +1963,17 @@ struct App::State {
                                     : isArchive(e.name) ? L("Archive", "Arquivo compactado")
                                                         : (ext.empty() ? "" : upper(ext)));
         }
-        fact(L("Modified", "Modificado"), dateText(e.modified));
+        if (e.modified == 0) {
+            // Read only for the entry with the focus: one look per file at
+            // the memory card would slow every folder down.
+            auto found = modifiedCache.find(path);
+            if (found == modifiedCache.end()) {
+                found = modifiedCache.emplace(path, fileops::modifiedTime(path)).first;
+            }
+            fact(L("Modified", "Modificado"), dateText(found->second));
+        } else {
+            fact(L("Modified", "Modificado"), dateText(e.modified));
+        }
         if (!e.folder && isVpk(e.name)) {
             const auto info = vpkInfo.find(path);
             if (info != vpkInfo.end()) {
@@ -2150,7 +2308,9 @@ struct App::State {
                  "partições)"),
                30, 66, Small, pal::Muted);
         const int count = static_cast<int>(found.size());
-        if (count == 0) {
+        if (count == 0 && vpkScanning) {
+            g.text(L("Searching…", "Procurando…"), 44, ListTop + 20, Body, pal::Muted);
+        } else if (count == 0) {
             g.icon("package", 44, ListTop + 20, 40, pal::Faint);
             g.paragraph(L("No VPK found. Send one from the web page or download a link.",
                           "Nenhum VPK encontrado. Envie um pela página web ou baixe um link."),
@@ -2184,7 +2344,7 @@ struct App::State {
                     {L("Title ID", "Title ID"), info->second.titleId},
                     {L("Version", "Versão"), info->second.version},
                     {L("Unpacked", "Descompactado"), sizeText(info->second.unpackedSize)},
-                    {L("Installed", "Instalado"), platform::appInstalled(info->second.titleId)
+                    {L("Installed", "Instalado"), installedNow(info->second.titleId)
                                                       ? L("Yes (update)", "Sim (atualiza)")
                                                       : L("No", "Não")},
                 };
@@ -2508,7 +2668,7 @@ struct App::State {
 
     void drawOverlays()
     {
-        menu.slide = approach(menu.slide, menu.open ? 1.0f : 0.0f, 1.0 / 60, 18);
+        menu.slide = approach(menu.slide, menu.open ? 1.0f : 0.0f, dt, 18);
         if (menu.slide > 0.01f) {
             g.rect(0, 0, Gfx::Width, Gfx::Height, pal::Shade.fade(menu.slide * 0.8f));
             const float w = 340;
@@ -2564,7 +2724,7 @@ struct App::State {
             }
         }
 
-        jobShown = approach(jobShown, job ? 1.0f : 0.0f, 1.0 / 60, 20);
+        jobShown = approach(jobShown, job ? 1.0f : 0.0f, dt, 20);
         if (job) {
             g.rect(0, 0, Gfx::Width, Gfx::Height, pal::Shade.fade(jobShown));
             const float w = 600, h = 190;
@@ -2616,6 +2776,16 @@ struct App::State {
     void frame(uint32_t buttons, double seconds)
     {
         now += seconds;
+        dt = std::max(1.0 / 240, std::min(seconds, 0.1));
+        takeInspected();
+        takeVpkScan();
+        if (screen != lastScreen) {
+            // Back home: the VPK count may have changed while away.
+            if (screen == Screen::Home) {
+                vpksScanned = false;
+            }
+            lastScreen = screen;
+        }
         input.update(buttons, seconds);
         if (now - lastPoll > 1.0) {
             lastPoll = now;

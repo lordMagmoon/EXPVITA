@@ -7,6 +7,11 @@
 #include "platform.hpp"
 #include "sfo.hpp"
 #include "sha1.hpp"
+#include "zip.hpp"
+
+#include <zlib.h>
+
+#include <cstdio>
 
 #include <cstring>
 #include <vector>
@@ -111,6 +116,117 @@ private:
     uint64_t total_;
 };
 
+// Reads up to limit bytes from the start of one ZIP entry, unpacking only
+// what is needed: a VPK's param.sfo whole, and just the head of its
+// eboot.bin, which in a port can be tens of megabytes.
+bool readEntryStart(const std::string &zipPath, const zip::Entry &entry, size_t limit,
+                    std::string &out)
+{
+    out.clear();
+    if (!zip::readable(entry)) {
+        return false;
+    }
+    FILE *file = std::fopen(zipPath.c_str(), "rb");
+    if (file == nullptr) {
+        return false;
+    }
+    bool ok = false;
+    unsigned char header[30];
+    if (std::fseek(file, static_cast<long>(entry.localHeaderOffset), SEEK_SET) == 0 &&
+        std::fread(header, 1, sizeof(header), file) == sizeof(header) &&
+        header[0] == 'P' && header[1] == 'K' && header[2] == 3 && header[3] == 4) {
+        const unsigned nameLength = header[26] | (header[27] << 8);
+        const unsigned extraLength = header[28] | (header[29] << 8);
+        if (std::fseek(file, static_cast<long>(nameLength + extraLength), SEEK_CUR) == 0) {
+            const size_t wanted = static_cast<size_t>(
+                std::min<uint64_t>(entry.size, static_cast<uint64_t>(limit)));
+            if (entry.method == 0) {
+                out.resize(wanted);
+                ok = std::fread(&out[0], 1, wanted, file) == wanted;
+            } else {
+                z_stream stream {};
+                if (inflateInit2(&stream, -MAX_WBITS) == Z_OK) {
+                    std::vector<unsigned char> input(16 * 1024);
+                    out.resize(wanted);
+                    stream.next_out = reinterpret_cast<Bytef *>(&out[0]);
+                    stream.avail_out = static_cast<uInt>(wanted);
+                    uint64_t left = entry.compressedSize;
+                    int result = Z_OK;
+                    while (stream.avail_out > 0 && result == Z_OK && left > 0) {
+                        const size_t chunk = static_cast<size_t>(
+                            std::min<uint64_t>(left, input.size()));
+                        const size_t got = std::fread(input.data(), 1, chunk, file);
+                        if (got == 0) {
+                            break;
+                        }
+                        left -= got;
+                        stream.next_in = input.data();
+                        stream.avail_in = static_cast<uInt>(got);
+                        while (stream.avail_in > 0 && stream.avail_out > 0 && result == Z_OK) {
+                            result = inflate(&stream, Z_NO_FLUSH);
+                        }
+                    }
+                    ok = stream.avail_out == 0 || result == Z_STREAM_END;
+                    out.resize(wanted - stream.avail_out);
+                    inflateEnd(&stream);
+                }
+            }
+        }
+    }
+    std::fclose(file);
+    return ok;
+}
+
+// The quick way: param.sfo and the head of eboot.bin straight from the ZIP.
+// False when the VPK is not a plain ZIP, so the slow way is used.
+bool inspectZip(const std::string &vpkPath, Info &info, std::string &error)
+{
+    zip::Archive archive;
+    std::string zipError;
+    if (!zip::readArchive(vpkPath, archive, zipError)) {
+        return false;
+    }
+    const zip::Entry *sfoEntry = nullptr;
+    const zip::Entry *ebootEntry = nullptr;
+    for (const zip::Entry &entry : archive.entries) {
+        if (entry.path == "sce_sys/param.sfo") sfoEntry = &entry;
+        if (entry.path == "eboot.bin") ebootEntry = &entry;
+    }
+    if (sfoEntry == nullptr) {
+        error = "This VPK has no sce_sys/param.sfo, so it is not a Vita app.";
+        return true; // answered: it is not an app
+    }
+    std::string data;
+    if (!readEntryStart(vpkPath, *sfoEntry, 1 << 20, data)) {
+        return false;
+    }
+    sfo::Values values;
+    if (!sfo::parse(data, values, error)) {
+        return true;
+    }
+    info.title = values.get("TITLE");
+    info.titleId = values.get("TITLE_ID");
+    info.version = values.get("APP_VER");
+    info.contentId = values.get("CONTENT_ID");
+    info.unpackedSize = archive.totalSize;
+    if (!validTitleId(info.titleId)) {
+        error = "The app's title ID \"" + info.titleId +
+                "\" is not 9 capital letters and digits.";
+        return true;
+    }
+    info.extendedPermissions = false;
+    std::string head;
+    if (ebootEntry != nullptr && readEntryStart(vpkPath, *ebootEntry, 0x88, head) &&
+        head.size() >= 0x88 && head.compare(0, 4, "SCE\0", 4) == 0) {
+        uint64_t authId = 0;
+        for (int i = 7; i >= 0; --i) {
+            authId = (authId << 8) | uint8_t(head[0x80 + i]);
+        }
+        info.extendedPermissions = authId != HomebrewAuthId;
+    }
+    return true;
+}
+
 } // namespace
 
 bool validTitleId(const std::string &titleId)
@@ -184,6 +300,12 @@ bool inspect(const std::string &vpkPath, const std::string &scratch, Info &info,
              std::string &error)
 {
     info = Info();
+    error.clear();
+    if (inspectZip(vpkPath, info, error)) {
+        return error.empty();
+    }
+    info = Info();
+    error.clear();
     archives::Listing listing;
     if (!archives::read(vpkPath, archives::Scan::Quick, listing, error)) {
         if (error.empty()) {

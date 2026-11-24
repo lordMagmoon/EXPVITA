@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <algorithm>
 #include <map>
 #include <sstream>
 #include <string>
@@ -231,6 +232,24 @@ int script(app::Service &service, const std::string &file, const std::string &sh
             words >> ms;
             usleep(ms * 1000);
             step(0);
+        } else if (command == "bench") {
+            // bench N [botão]: N quadros (apertando o botão a cada 8, se dado)
+            // e o tempo médio por quadro.
+            int frames = 60;
+            std::string name;
+            words >> frames >> name;
+            const uint32_t button = buttonNamed(name);
+            const Uint64 start = SDL_GetPerformanceCounter();
+            Uint64 worst = 0, last = start;
+            for (int i = 0; i < frames; ++i) {
+                step(button != 0 && i % 8 == 0 ? button : 0);
+                const Uint64 now = SDL_GetPerformanceCounter();
+                worst = std::max(worst, now - last);
+                last = now;
+            }
+            const double freq = double(SDL_GetPerformanceFrequency());
+            std::printf("bench %-12s %6.2f ms/quadro (pior %6.1f ms)\n", name.c_str(),
+                        (last - start) * 1000.0 / freq / frames, worst * 1000.0 / freq);
         } else if (command == "shot") {
             std::string name;
             words >> name;
