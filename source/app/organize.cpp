@@ -8,6 +8,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 namespace organize {
@@ -89,68 +90,105 @@ void findEmpty(const std::string &folder, int depth, std::vector<std::string> &o
     }
 }
 
-uint64_t le64(const std::string &data, size_t at)
+// Looks for "ux0:data/<name>" in bytes that arrive in pieces. A name that
+// runs into the end of a piece is left for the next one, which starts with
+// the last bytes of this one.
+class Finder {
+public:
+    explicit Finder(std::set<std::string> &folders) : folders_(folders) {}
+
+    void feed(const char *bytes, size_t size)
+    {
+        window_.assign(tail_);
+        window_.append(bytes, size);
+        static const char *const Prefixes[] = {"ux0:data/", "ux0:/data/"};
+        for (const char *prefix : Prefixes) {
+            const size_t length = std::strlen(prefix);
+            size_t at = 0;
+            while ((at = window_.find(prefix, at)) != std::string::npos) {
+                at += length;
+                std::string name;
+                bool ended = false;
+                while (at < window_.size()) {
+                    const char c = window_[at];
+                    if (c == '/' || c == '\\' || c == '\0' || c == '"' ||
+                        static_cast<unsigned char>(c) < 0x20) {
+                        ended = true;
+                        break;
+                    }
+                    name += c;
+                    ++at;
+                }
+                if (ended && !name.empty() && name.find('%') == std::string::npos &&
+                    name.size() <= 64) {
+                    folders_.insert(name);
+                }
+            }
+        }
+        const size_t keep = std::min<size_t>(window_.size(), 96);
+        tail_.assign(window_, window_.size() - keep, keep);
+    }
+
+private:
+    std::set<std::string> &folders_;
+    std::string tail_;
+    std::string window_;
+};
+
+uint64_t le64(const unsigned char *at)
 {
     uint64_t value = 0;
     for (int i = 7; i >= 0; --i) {
-        value = (value << 8) | uint8_t(data[at + i]);
+        value = (value << 8) | at[i];
     }
     return value;
 }
 
-uint16_t le16(const std::string &data, size_t at)
+bool readAt(FILE *file, uint64_t offset, void *out, size_t size)
 {
-    return uint16_t(uint8_t(data[at]) | (uint8_t(data[at + 1]) << 8));
+    return std::fseek(file, static_cast<long>(offset), SEEK_SET) == 0 &&
+           std::fread(out, 1, size, file) == size;
 }
 
-bool inflate(const std::string &data, size_t offset, size_t length,
-             std::string &out)
+// Feeds length bytes from offset to the finder, unpacking them with zlib
+// when packed. 64 KB at a time: a port's eboot.bin can be bigger than the
+// memory EXP VITA has.
+void scanPart(FILE *file, uint64_t offset, uint64_t length, bool packed, Finder &finder,
+              const std::atomic<bool> *cancel)
 {
+    if (std::fseek(file, static_cast<long>(offset), SEEK_SET) != 0) {
+        return;
+    }
+    std::vector<unsigned char> input(64 * 1024), output(64 * 1024);
     z_stream stream;
     std::memset(&stream, 0, sizeof(stream));
-    if (inflateInit(&stream) != Z_OK) {
-        return false;
+    if (packed && inflateInit(&stream) != Z_OK) {
+        return;
     }
-    stream.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(data.data() + offset));
-    stream.avail_in = static_cast<uInt>(length);
-    char buffer[64 * 1024];
     int result = Z_OK;
-    while (result == Z_OK) {
-        stream.next_out = reinterpret_cast<Bytef *>(buffer);
-        stream.avail_out = sizeof(buffer);
-        result = ::inflate(&stream, Z_NO_FLUSH);
-        out.append(buffer, sizeof(buffer) - stream.avail_out);
-        if (out.size() > 256u * 1024 * 1024) {
-            break; // not a real segment
+    while (length > 0 && result == Z_OK && !(cancel != nullptr && cancel->load())) {
+        const size_t chunk = static_cast<size_t>(std::min<uint64_t>(length, input.size()));
+        const size_t got = std::fread(input.data(), 1, chunk, file);
+        if (got == 0) {
+            break;
+        }
+        length -= got;
+        if (!packed) {
+            finder.feed(reinterpret_cast<const char *>(input.data()), got);
+            continue;
+        }
+        stream.next_in = input.data();
+        stream.avail_in = static_cast<uInt>(got);
+        while (stream.avail_in > 0 && result == Z_OK) {
+            stream.next_out = output.data();
+            stream.avail_out = static_cast<uInt>(output.size());
+            result = ::inflate(&stream, Z_NO_FLUSH);
+            finder.feed(reinterpret_cast<const char *>(output.data()),
+                        output.size() - stream.avail_out);
         }
     }
-    inflateEnd(&stream);
-    return result == Z_STREAM_END;
-}
-
-void collect(const std::string &bytes, std::set<std::string> &folders)
-{
-    static const char *const Prefixes[] = {"ux0:data/", "ux0:/data/"};
-    for (const char *prefix : Prefixes) {
-        const size_t length = std::strlen(prefix);
-        size_t at = 0;
-        while ((at = bytes.find(prefix, at)) != std::string::npos) {
-            at += length;
-            std::string name;
-            while (at < bytes.size()) {
-                const char c = bytes[at];
-                if (c == '/' || c == '\\' || c == '\0' || c == '"' ||
-                    static_cast<unsigned char>(c) < 0x20) {
-                    break;
-                }
-                name += c;
-                ++at;
-            }
-            if (!name.empty() && name.find('%') == std::string::npos &&
-                name.size() <= 64) {
-                folders.insert(name);
-            }
-        }
+    if (packed) {
+        inflateEnd(&stream);
     }
 }
 
@@ -190,42 +228,49 @@ bool systemFolder(const std::string &name)
     return false;
 }
 
-std::set<std::string> dataFoldersIn(const std::string &eboot)
+std::set<std::string> dataFoldersIn(const std::string &ebootPath,
+                                    const std::atomic<bool> *cancel)
 {
     std::set<std::string> folders;
+    FILE *file = std::fopen(ebootPath.c_str(), "rb");
+    if (file == nullptr) {
+        return folders;
+    }
+    Finder finder(folders);
+    std::fseek(file, 0, SEEK_END);
+    const long size = std::ftell(file);
     // A SELF: "SCE\0", then the offsets of the ELF header (0x40) and of the
-    // table that says where each segment is and whether it is compressed
+    // table that says where each segment is and whether it is packed
     // (0x58). Anything else is searched as it is.
-    if (eboot.size() < 0x80 || eboot.compare(0, 4, "SCE\0", 4) != 0) {
-        collect(eboot, folders);
+    unsigned char header[0x80];
+    if (size < 0x80 || !readAt(file, 0, header, sizeof(header)) ||
+        std::memcmp(header, "SCE\0", 4) != 0) {
+        scanPart(file, 0, size > 0 ? static_cast<uint64_t>(size) : 0, false, finder, cancel);
+        std::fclose(file);
         return folders;
     }
-    const uint64_t elfOffset = le64(eboot, 0x40);
-    const uint64_t sectionInfo = le64(eboot, 0x58);
-    if (elfOffset + 0x30 > eboot.size()) {
-        collect(eboot, folders);
-        return folders;
+    const uint64_t elfOffset = le64(header + 0x40);
+    const uint64_t sectionInfo = le64(header + 0x58);
+    unsigned char count[2] = {0, 0};
+    unsigned segments = 0;
+    if (readAt(file, elfOffset + 0x2C, count, 2)) {
+        segments = count[0] | (count[1] << 8);
     }
-    const unsigned segments = le16(eboot, elfOffset + 0x2C);
     for (unsigned i = 0; i < segments && i < 64; ++i) {
-        const size_t entry = sectionInfo + i * 32;
-        if (entry + 32 > eboot.size()) {
+        unsigned char entry[32];
+        if (!readAt(file, sectionInfo + i * 32, entry, sizeof(entry))) {
             break;
         }
-        const uint64_t offset = le64(eboot, entry);
-        const uint64_t length = le64(eboot, entry + 8);
-        const uint64_t compression = le64(eboot, entry + 16);
-        if (offset > eboot.size() || length > eboot.size() - offset) {
+        const uint64_t offset = le64(entry);
+        const uint64_t length = le64(entry + 8);
+        const uint64_t compression = le64(entry + 16);
+        if (offset > static_cast<uint64_t>(size) ||
+            length > static_cast<uint64_t>(size) - offset) {
             continue;
         }
-        if (compression == 2) {
-            std::string plain;
-            inflate(eboot, offset, length, plain);
-            collect(plain, folders);
-        } else {
-            collect(eboot.substr(offset, length), folders);
-        }
+        scanPart(file, offset, length, compression == 2, finder, cancel);
     }
+    std::fclose(file);
     return folders;
 }
 
@@ -277,17 +322,15 @@ Report scan(const std::string &root,
             continue;
         }
         const std::string folder = root + "/app/" + app.name;
-        std::string eboot;
-        if (!fs::readFile(folder + "/eboot.bin", eboot)) {
+        const std::string eboot = folder + "/eboot.bin";
+        if (!fileops::exists(eboot)) {
             continue;
         }
         ++report.appsChecked;
-        const auto wanted = dataFoldersIn(eboot);
+        const auto wanted = dataFoldersIn(eboot, cancel);
         for (const std::string &name : wanted) {
             used.insert(text::lower(name));
         }
-        eboot.clear();
-        eboot.shrink_to_fit();
         if (wanted.empty()) {
             continue;
         }

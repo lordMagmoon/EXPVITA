@@ -59,10 +59,12 @@ bool Gfx::init(SDL_Renderer *renderer, std::string &error)
 
 void Gfx::shutdown()
 {
-    for (auto &text : texts_) {
-        SDL_DestroyTexture(text.second.texture);
+    for (auto &atlas : atlases_) {
+        if (atlas.second.texture != nullptr) {
+            SDL_DestroyTexture(atlas.second.texture);
+        }
     }
-    texts_.clear();
+    atlases_.clear();
     for (auto &picture : pictures_) {
         if (picture.second.texture != nullptr) {
             SDL_DestroyTexture(picture.second.texture);
@@ -90,20 +92,15 @@ void Gfx::shutdown()
     TTF_Quit();
 }
 
-void Gfx::endFrame()
+void Gfx::endFrame() { ++frame_; }
+
+std::string Gfx::rendererName() const
 {
-    ++frame_;
-    if (texts_.size() < 300) {
-        return;
+    SDL_RendererInfo info;
+    if (renderer_ == nullptr || SDL_GetRendererInfo(renderer_, &info) != 0) {
+        return "?";
     }
-    for (auto it = texts_.begin(); it != texts_.end();) {
-        if (frame_ - it->second.lastUsed > 90) {
-            SDL_DestroyTexture(it->second.texture);
-            it = texts_.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    return info.name != nullptr ? info.name : "?";
 }
 
 SDL_Texture *Gfx::makeDisc(int size)
@@ -340,48 +337,98 @@ TTF_Font *Gfx::font(Font font)
     return opened;
 }
 
-Gfx::Text *Gfx::render(const std::string &value, Font style)
+Gfx::Atlas &Gfx::atlasFor(Font style)
 {
-    if (value.empty()) {
-        return nullptr;
+    Atlas &atlas = atlases_[key(style)];
+    if (atlas.texture == nullptr) {
+        atlas.size = style.size <= 22 ? 512 : 1024;
+        atlas.texture = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_ABGR8888,
+                                          SDL_TEXTUREACCESS_STATIC, atlas.size, atlas.size);
+        if (atlas.texture != nullptr) {
+            SDL_SetTextureBlendMode(atlas.texture, SDL_BLENDMODE_BLEND);
+            std::vector<uint32_t> clear(static_cast<size_t>(atlas.size) * atlas.size, 0);
+            SDL_UpdateTexture(atlas.texture, nullptr, clear.data(), atlas.size * 4);
+        }
     }
-    const std::string id = std::to_string(key(style)) + '|' + value;
-    auto found = texts_.find(id);
-    if (found != texts_.end()) {
-        found->second.lastUsed = frame_;
-        return &found->second;
+    return atlas;
+}
+
+const Gfx::Glyph &Gfx::glyph(Font style, uint32_t codepoint, Atlas *&out)
+{
+    static const Glyph none;
+    Atlas &atlas = atlasFor(style);
+    out = &atlas;
+    const auto found = atlas.glyphs.find(codepoint);
+    if (found != atlas.glyphs.end()) {
+        return found->second;
     }
     TTF_Font *opened = font(style);
-    if (opened == nullptr) {
-        return nullptr;
+    if (opened == nullptr || atlas.texture == nullptr) {
+        return none;
     }
+    Glyph made;
+    int minx = 0, maxx = 0, miny = 0, maxy = 0, advance = 0;
+    if (TTF_GlyphMetrics32(opened, codepoint, &minx, &maxx, &miny, &maxy, &advance) == 0) {
+        made.advance = advance;
+    }
+    SDL_Surface *rendered =
+        TTF_RenderGlyph32_Blended(opened, codepoint, SDL_Color{255, 255, 255, 255});
     SDL_Surface *surface =
-        TTF_RenderUTF8_Blended(opened, value.c_str(), SDL_Color{255, 255, 255, 255});
-    if (surface == nullptr) {
-        return nullptr;
+        rendered != nullptr ? SDL_ConvertSurfaceFormat(rendered, SDL_PIXELFORMAT_ABGR8888, 0)
+                            : nullptr;
+    if (rendered != nullptr) {
+        SDL_FreeSurface(rendered);
     }
-    Text text;
-    text.texture = SDL_CreateTextureFromSurface(renderer_, surface);
-    text.w = surface->w;
-    text.h = surface->h;
-    text.lastUsed = frame_;
-    SDL_FreeSurface(surface);
-    if (text.texture == nullptr) {
-        return nullptr;
+    if (surface != nullptr && surface->w > 0 && surface->h > 0) {
+        const int w = surface->w, h = surface->h;
+        if (atlas.x + w + 1 > atlas.size) {
+            atlas.x = 0;
+            atlas.y += atlas.row + 1;
+            atlas.row = 0;
+        }
+        if (atlas.y + h + 1 > atlas.size) {
+            // Full: start again. The letters still in use come back as they
+            // are drawn.
+            atlas.glyphs.clear();
+            atlas.x = atlas.y = atlas.row = 0;
+        }
+        SDL_Rect place{atlas.x, atlas.y, w, h};
+        SDL_UpdateTexture(atlas.texture, &place, surface->pixels, surface->pitch);
+        made.src = place;
+        atlas.x += w + 1;
+        atlas.row = std::max(atlas.row, h);
     }
-    SDL_SetTextureBlendMode(text.texture, SDL_BLENDMODE_BLEND);
-    return &(texts_[id] = text);
+    if (surface != nullptr) {
+        SDL_FreeSurface(surface);
+    }
+    return atlas.glyphs[codepoint] = made;
 }
+
+namespace {
+
+// The next character of UTF-8 text, moving i past it.
+uint32_t nextCodepoint(const std::string &text, size_t &i)
+{
+    const unsigned char c = static_cast<unsigned char>(text[i]);
+    const size_t length = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+    uint32_t codepoint = length == 1 ? c : length == 2 ? (c & 0x1F) : length == 3 ? (c & 0x0F) : (c & 0x07);
+    for (size_t k = 1; k < length && i + k < text.size(); ++k) {
+        codepoint = (codepoint << 6) | (static_cast<unsigned char>(text[i + k]) & 0x3F);
+    }
+    i += length;
+    return codepoint;
+}
+
+} // namespace
 
 int Gfx::measure(const std::string &value, Font style)
 {
-    TTF_Font *opened = font(style);
-    int w = 0, h = 0;
-    if (opened == nullptr || value.empty() ||
-        TTF_SizeUTF8(opened, value.c_str(), &w, &h) != 0) {
-        return 0;
+    int width = 0;
+    Atlas *atlas = nullptr;
+    for (size_t i = 0; i < value.size();) {
+        width += glyph(style, nextCodepoint(value, i), atlas).advance;
     }
-    return w;
+    return width;
 }
 
 int Gfx::textWidth(const std::string &value, Font style)
@@ -514,20 +561,57 @@ int Gfx::text(const std::string &value, float x, float y, Font style, Color colo
               Align align, int maxWidth)
 {
     const std::string shown = maxWidth > 0 ? fit(value, style, maxWidth) : value;
-    Text *text = render(shown, style);
-    if (text == nullptr) {
+    if (shown.empty()) {
         return 0;
     }
-    float left = x;
+    const int width = textWidth(shown, style);
+    float pen = x;
     if (align == Align::Center) {
-        left = x - text->w / 2.0f;
+        pen = x - width / 2.0f;
     } else if (align == Align::Right) {
-        left = x - text->w;
+        pen = x - width;
     }
-    setColor(text->texture, color);
-    SDL_FRect box{std::floor(left), std::floor(y), float(text->w), float(text->h)};
-    SDL_RenderCopyF(renderer_, text->texture, nullptr, &box);
-    return text->w;
+    pen = std::floor(pen);
+    const float top = std::floor(y);
+    // Letters first (this may add some to the atlas), then one batch.
+    Atlas *atlas = nullptr;
+    vertices_.clear();
+    indices_.clear();
+    const SDL_Color tint{color.r, color.g, color.b, color.a};
+    std::vector<std::pair<SDL_Rect, float>> quads;
+    for (size_t i = 0; i < shown.size();) {
+        const Glyph &g = glyph(style, nextCodepoint(shown, i), atlas);
+        if (g.src.w > 0) {
+            quads.emplace_back(g.src, pen);
+        }
+        pen += g.advance;
+    }
+    if (atlas == nullptr || atlas->texture == nullptr || quads.empty()) {
+        return width;
+    }
+    const float size = static_cast<float>(atlas->size);
+    for (const auto &quad : quads) {
+        const SDL_Rect &r = quad.first;
+        const float left = quad.second, right = left + r.w;
+        const float bottom = top + r.h;
+        const float u0 = r.x / size, v0 = r.y / size;
+        const float u1 = (r.x + r.w) / size, v1 = (r.y + r.h) / size;
+        const int base = static_cast<int>(vertices_.size());
+        vertices_.push_back({{left, top}, tint, {u0, v0}});
+        vertices_.push_back({{right, top}, tint, {u1, v0}});
+        vertices_.push_back({{right, bottom}, tint, {u1, v1}});
+        vertices_.push_back({{left, bottom}, tint, {u0, v1}});
+        const int corners[6] = {0, 1, 2, 0, 2, 3};
+        for (int c : corners) {
+            indices_.push_back(base + c);
+        }
+    }
+    SDL_SetTextureColorMod(atlas->texture, 255, 255, 255);
+    SDL_SetTextureAlphaMod(atlas->texture, 255);
+    SDL_RenderGeometry(renderer_, atlas->texture, vertices_.data(),
+                       static_cast<int>(vertices_.size()), indices_.data(),
+                       static_cast<int>(indices_.size()));
+    return width;
 }
 
 Gfx::Picture *Gfx::picture(const std::string &path)

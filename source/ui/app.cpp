@@ -19,6 +19,8 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <exception>
+#include <new>
 #include <unistd.h>
 #include <functional>
 #include <map>
@@ -306,7 +308,20 @@ private:
     static void *run(void *self)
     {
         Job &job = *static_cast<Job *>(self);
-        job.work(job);
+        // Whatever goes wrong in here ends as a message on the screen, not
+        // as the app closing.
+        try {
+            job.work(job);
+        } catch (const std::bad_alloc &) {
+            job.ok = false;
+            job.message = L("Not enough memory for this.", "Memória insuficiente para isso.");
+        } catch (const std::exception &e) {
+            job.ok = false;
+            job.message = e.what();
+        } catch (...) {
+            job.ok = false;
+            job.message = L("Something went wrong.", "Algo deu errado.");
+        }
         job.finished = true;
         return nullptr;
     }
@@ -486,6 +501,9 @@ struct App::State {
     double dt = 1.0 / 60;
     bool quit = false;
     Screen lastScreen = Screen::Home;
+    // SELECT shows how fast frames are drawn, to find what is slow.
+    bool showPerf = false;
+    double frameAverage = 1.0 / 60;
     bool vpksScanned = false;
 
     Screen screen = Screen::Home;
@@ -1448,6 +1466,9 @@ struct App::State {
             },
             [this, result](Job &job) {
                 if (!job.ok) {
+                    if (!job.message.empty()) {
+                        tell(L("Analysis stopped", "Análise interrompida"), job.message, false);
+                    }
                     return;
                 }
                 report = *result;
@@ -2800,6 +2821,10 @@ struct App::State {
             }
         }
         platform::keepAwake();
+        frameAverage = frameAverage * 0.95 + seconds * 0.05;
+        if (pressed(Button::Select)) {
+            showPerf = !showPerf;
+        }
 
         if (!overlayInput()) {
             switch (screen) {
@@ -2830,6 +2855,15 @@ struct App::State {
         case Screen::About: drawAbout(); break;
         }
         drawOverlays();
+        if (showPerf) {
+            char text[96];
+            std::snprintf(text, sizeof(text), "%.0f fps  %.1f ms  %s",
+                          frameAverage > 0 ? 1.0 / frameAverage : 0.0,
+                          frameAverage * 1000.0, g.rendererName().c_str());
+            const int w = g.textWidth(text, SmallStrong) + 24;
+            g.round(Gfx::Width / 2 - w / 2, 8, w, 28, 14, rgb(0, 0, 0, 200));
+            g.text(text, Gfx::Width / 2, 13, SmallStrong, pal::Warn, Align::Center);
+        }
         g.endFrame();
     }
 };

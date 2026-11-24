@@ -54,3 +54,7 @@ press r
 shot 15-downloads-historico
 screen receive
 shot 16-receber
+screen home
+press select
+shot 17-medidor
+press select

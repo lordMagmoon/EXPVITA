@@ -27,8 +27,16 @@ int main()
     SDL_Window *window = SDL_CreateWindow("EXP VITA", SDL_WINDOWPOS_UNDEFINED,
                                           SDL_WINDOWPOS_UNDEFINED, ui::Gfx::Width,
                                           ui::Gfx::Height, 0);
+    // The Vita's own GPU path. VitaSDK's SDL2 also has OpenGL ES through
+    // vitaGL, which it would pick first, and which is much slower.
+    SDL_SetHint(SDL_HINT_RENDER_DRIVER, "VITA gxm");
+    SDL_SetHint(SDL_HINT_RENDER_BATCHING, "1");
     SDL_Renderer *renderer = SDL_CreateRenderer(
         window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (renderer == nullptr) {
+        SDL_SetHint(SDL_HINT_RENDER_DRIVER, "");
+        renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
+    }
 
     ui::Gfx gfx;
     std::string error;

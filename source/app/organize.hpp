@@ -54,10 +54,12 @@ struct Applied {
 // Missing data cannot be fixed here; those findings are only reported.
 Applied apply(const Report &report);
 
-// The data folders ("ux0:data/gtasa" as "gtasa") an eboot.bin names, after
-// unpacking its compressed segments. Folder names only: a path with a
-// format code ("ux0:data/%s") names none.
-std::set<std::string> dataFoldersIn(const std::string &eboot);
+// The data folders ("ux0:data/gtasa" as "gtasa") the eboot.bin at this path
+// names, unpacking its compressed segments 64 KB at a time, so a big port
+// never has to fit in memory. Folder names only: a path with a format code
+// ("ux0:data/%s") names none.
+std::set<std::string> dataFoldersIn(const std::string &ebootPath,
+                                    const std::atomic<bool> *cancel = nullptr);
 
 // Whether a top-level folder of ux0: belongs to the system and is never
 // touched ("app", "license", "tai", "sce_sys", ...).

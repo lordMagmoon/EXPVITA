@@ -39,8 +39,8 @@ std::string hex(const uint8_t *data, size_t size)
 
 int main(int argc, char **argv)
 {
-    if (argc < 4) {
-        std::fprintf(stderr, "uso: %s <raiz> <port.vpk> <full.vpk>\n", argv[0]);
+    if (argc < 5) {
+        std::fprintf(stderr, "uso: %s <raiz> <port.vpk> <full.vpk> <eboot grande>\n", argv[0]);
         return 2;
     }
     const std::string root = argv[1];
@@ -125,6 +125,12 @@ int main(int argc, char **argv)
     check(report.count(organize::Kind::MissingData) == 0 &&
               report.count(organize::Kind::EmptyData) == 0,
           "com os dados no lugar, nada é avisado");
+
+    // Um eboot.bin de port grande: lido em pedaços, sem caber na memória, e
+    // com um nome cortado entre dois pedaços.
+    const auto big = organize::dataFoldersIn(argv[4]);
+    check(big.count("bigport") == 1 && big.count("endport") == 1 && big.size() == 2,
+          "eboot de 50 MB: pastas achadas lendo em pedaços (" + std::to_string(big.size()) + ")");
 
     std::printf(failures == 0 ? "Todos os testes passaram.\n" : "%d falha(s).\n", failures);
     return failures == 0 ? 0 : 1;

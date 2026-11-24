@@ -83,12 +83,22 @@ public:
     void qr(const std::string &textToEncode, float x, float y, float size);
 
     SDL_Renderer *renderer() const { return renderer_; }
+    // The renderer SDL is using ("VITA gxm" is the Vita's own GPU path).
+    std::string rendererName() const;
 
 private:
-    struct Text {
+    // Text is drawn from an atlas: each letter is drawn once into one
+    // texture per font, and a line becomes one batch of quads. Making a
+    // texture for every new string is slow on the Vita's GPU.
+    struct Glyph {
+        SDL_Rect src{0, 0, 0, 0};
+        int advance = 0;
+    };
+    struct Atlas {
         SDL_Texture *texture = nullptr;
-        int w = 0, h = 0;
-        unsigned lastUsed = 0;
+        int size = 512;
+        int x = 0, y = 0, row = 0;
+        std::unordered_map<uint32_t, Glyph> glyphs;
     };
     struct Picture {
         SDL_Texture *texture = nullptr;
@@ -96,7 +106,8 @@ private:
     };
 
     TTF_Font *font(Font font);
-    Text *render(const std::string &value, Font font);
+    const Glyph &glyph(Font font, uint32_t codepoint, Atlas *&atlas);
+    Atlas &atlasFor(Font font);
     Picture *picture(const std::string &path);
     SDL_Texture *makeDisc(int size);
     SDL_Texture *ring(int radius, int thickness);
@@ -106,7 +117,9 @@ private:
     SDL_Texture *disc_ = nullptr;
     SDL_Texture *background_ = nullptr;
     std::map<int, TTF_Font *> fonts_;
-    std::map<std::string, Text> texts_;
+    std::map<int, Atlas> atlases_;
+    std::vector<SDL_Vertex> vertices_;
+    std::vector<int> indices_;
     std::map<std::string, Picture> pictures_;
     std::map<int, SDL_Texture *> rings_;
     // Measuring text is slow on the Vita: widths, cut lines and wrapped
