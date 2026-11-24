@@ -1,0 +1,2689 @@
+#include "app.hpp"
+
+#include "archives.hpp"
+#include "file_ops.hpp"
+#include "fs_util.hpp"
+#include "organize.hpp"
+#include "platform.hpp"
+#include "text.hpp"
+#include "vpk.hpp"
+
+#include <pthread.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <set>
+#include <sstream>
+
+namespace ui {
+
+namespace {
+bool portuguese = true;
+} // namespace
+
+const char *L(const char *english, const char *portuguese_)
+{
+    return portuguese ? portuguese_ : english;
+}
+
+namespace {
+
+using platform::Button;
+namespace pal = palette;
+
+constexpr Font Huge{40, Weight::Light};
+constexpr Font Title{30, Weight::SemiBold};
+constexpr Font Heading{21, Weight::SemiBold};
+constexpr Font Body{18, Weight::Regular};
+constexpr Font BodyStrong{18, Weight::SemiBold};
+constexpr Font Small{15, Weight::Regular};
+constexpr Font SmallStrong{15, Weight::SemiBold};
+constexpr Font Tiny{13, Weight::Regular};
+
+constexpr float ListTop = 104;
+constexpr float ListBottom = 494;
+constexpr float RowHeight = 46;
+
+// ---------------------------------------------------------------- helpers
+
+std::string sizeText(uint64_t bytes)
+{
+    char text[32];
+    if (bytes >= 1024ULL * 1024 * 1024) {
+        std::snprintf(text, sizeof(text), "%.2f GB", bytes / 1073741824.0);
+    } else if (bytes >= 1024ULL * 1024) {
+        std::snprintf(text, sizeof(text), "%.1f MB", bytes / 1048576.0);
+    } else if (bytes >= 1024) {
+        std::snprintf(text, sizeof(text), "%.0f KB", bytes / 1024.0);
+    } else {
+        std::snprintf(text, sizeof(text), "%llu B", static_cast<unsigned long long>(bytes));
+    }
+    return text;
+}
+
+std::string dateText(int64_t seconds, bool utc = false)
+{
+    if (seconds <= 0) {
+        return "";
+    }
+    const std::time_t t =
+        static_cast<std::time_t>(seconds + (utc ? platform::utcOffsetSeconds() : 0));
+    std::tm when {};
+    gmtime_r(&t, &when);
+    char text[64];
+    std::snprintf(text, sizeof(text), "%02d/%02d/%04d %02d:%02d", when.tm_mday,
+                  when.tm_mon + 1, when.tm_year + 1900, when.tm_hour, when.tm_min);
+    return text;
+}
+
+std::string join(const std::string &base, const std::string &name)
+{
+    if (base.empty()) {
+        return name;
+    }
+    return base.back() == '/' ? base + name : base + "/" + name;
+}
+
+std::string baseName(const std::string &path)
+{
+    const size_t slash = path.find_last_of('/');
+    std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+    return name;
+}
+
+std::string extOf(const std::string &name)
+{
+    const size_t dot = name.rfind('.');
+    return dot == std::string::npos ? "" : text::lower(name.substr(dot + 1));
+}
+
+std::string stemOf(const std::string &name)
+{
+    const size_t dot = name.rfind('.');
+    return dot == std::string::npos || dot == 0 ? name : name.substr(0, dot);
+}
+
+bool isVpk(const std::string &name) { return extOf(name) == "vpk"; }
+
+std::string upper(std::string value)
+{
+    for (char &c : value) {
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    return value;
+}
+
+bool isArchive(const std::string &name)
+{
+    static const char *const known[] = {"zip", "7z", "rar", "tar", "gz", "tgz", "xz",
+                                        "bz2", "zst"};
+    const std::string ext = extOf(name);
+    for (const char *k : known) {
+        if (ext == k) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string iconFor(const fs::Entry &entry)
+{
+    if (entry.folder) {
+        return "folder";
+    }
+    const std::string ext = extOf(entry.name);
+    if (ext == "vpk") return "package";
+    if (isArchive(entry.name)) return "file-archive";
+    if (ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "bmp" || ext == "gif")
+        return "image";
+    if (ext == "mp3" || ext == "ogg" || ext == "wav" || ext == "flac" || ext == "at9")
+        return "file-music";
+    if (ext == "txt" || ext == "ini" || ext == "cfg" || ext == "log" || ext == "json" ||
+        ext == "xml" || ext == "md")
+        return "file-text";
+    if (ext == "bin" || ext == "suprx" || ext == "skprx" || ext == "self" || ext == "elf")
+        return "file-code";
+    return "file";
+}
+
+// The download engine's messages (English, from 3dsDL), in the language in
+// use. The HTTP code, when there is one, is kept.
+std::string translated(const std::string &message)
+{
+    if (!portuguese || message.empty()) {
+        return message;
+    }
+    std::string code;
+    const size_t http = message.find("(HTTP ");
+    if (http != std::string::npos) {
+        code = " " + message.substr(http, message.find(')', http) - http + 1);
+    }
+    const struct {
+        const char *starts, *pt;
+    } known[] = {
+        {"The file was not found", "O arquivo não foi encontrado no servidor."},
+        {"Could not find the server", "Servidor não encontrado. Confira o Wi-Fi e o link."},
+        {"Could not connect", "Não foi possível conectar ao servidor. Confira o Wi-Fi."},
+        {"The connection timed out", "A conexão expirou: o servidor parou de responder."},
+        {"The server's certificate is not valid yet",
+         "O certificado do site ainda não vale pela data do Vita. Confira data e hora."},
+        {"The server's certificate has expired",
+         "O certificado do site venceu pela data do Vita. Confira data e hora."},
+        {"The server's certificate", "O certificado do site não pôde ser verificado."},
+        {"The secure connection", "A conexão segura com o servidor falhou."},
+        {"That link is not a valid URL", "Este link não é válido."},
+        {"Only http:// and https://", "Só links http:// e https:// são aceitos."},
+        {"The link redirected too many times", "O link redirecionou vezes demais."},
+        {"The file is too large", "Arquivo grande demais para o cartão (4 GB ou mais)."},
+        {"Stopped", "Interrompido."},
+        {"The server refused", "O servidor recusou o pedido."},
+        {"There is not enough", "Espaço livre insuficiente."},
+        {"Not enough", "Espaço livre insuficiente."},
+    };
+    for (const auto &k : known) {
+        if (message.compare(0, std::strlen(k.starts), k.starts) == 0) {
+            return k.pt + (message.find("HTTP") != std::string::npos ? code : "");
+        }
+    }
+    if (http != std::string::npos) {
+        return "O download falhou" + code + ".";
+    }
+    return message;
+}
+
+float approach(float current, float target, double seconds, float speed = 16.0f)
+{
+    return current + (target - current) * (1.0f - std::exp(-speed * float(seconds)));
+}
+
+// Partitions the system needs untouched: listed, never written.
+bool readOnlyPath(const std::string &path)
+{
+    static const char *const devices[] = {"vs0:", "os0:", "sa0:", "pd0:", "tm0:", "vd0:"};
+    for (const char *device : devices) {
+        if (path.compare(0, std::strlen(device), device) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------- input
+
+struct Input {
+    uint32_t held = 0;
+    uint32_t pressed = 0;  // went down this frame
+    uint32_t repeated = 0; // pressed, or held long enough to repeat
+    double timers[12] = {};
+
+    void update(uint32_t now, double seconds)
+    {
+        pressed = now & ~held;
+        repeated = pressed;
+        const uint32_t repeating = Button::Up | Button::Down | Button::Left |
+                                   Button::Right | Button::L | Button::R;
+        for (int bit = 0; bit < 12; ++bit) {
+            const uint32_t mask = 1u << bit;
+            if (!(repeating & mask) || !(now & mask)) {
+                continue;
+            }
+            if (pressed & mask) {
+                timers[bit] = 0.36;
+            } else {
+                timers[bit] -= seconds;
+                if (timers[bit] <= 0) {
+                    repeated |= mask;
+                    timers[bit] = 0.07;
+                }
+            }
+        }
+        held = now;
+    }
+};
+
+// ---------------------------------------------------------------- jobs
+
+// Slow work (copy, extract, install, scan) runs here, off the screen's
+// thread, while a progress card is shown.
+class Job {
+public:
+    std::string title;
+    std::atomic<bool> cancel{false};
+    std::atomic<bool> finished{false};
+    bool cancellable = true;
+    bool ok = false;
+    std::string message;
+    std::function<void(Job &)> work;
+    std::function<void(Job &)> after; // on the screen's thread, once done
+
+    void progress(uint64_t done, uint64_t total, const std::string &label)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        done_ = done;
+        total_ = total;
+        label_ = label;
+    }
+    void read(uint64_t &done, uint64_t &total, std::string &label)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        done = done_;
+        total = total_;
+        label = label_;
+    }
+    void start()
+    {
+        pthread_attr_t attributes;
+        pthread_attr_init(&attributes);
+        pthread_attr_setstacksize(&attributes, 1024 * 1024);
+        started_ = pthread_create(&thread_, &attributes, run, this) == 0;
+        pthread_attr_destroy(&attributes);
+        if (!started_) {
+            message = "Could not start the work.";
+            finished = true;
+        }
+    }
+    void join()
+    {
+        if (started_) {
+            pthread_join(thread_, nullptr);
+            started_ = false;
+        }
+    }
+    ~Job() { join(); }
+
+private:
+    static void *run(void *self)
+    {
+        Job &job = *static_cast<Job *>(self);
+        job.work(job);
+        job.finished = true;
+        return nullptr;
+    }
+    std::mutex mutex_;
+    uint64_t done_ = 0, total_ = 0;
+    std::string label_;
+    pthread_t thread_{};
+    bool started_ = false;
+};
+
+class FileProgress : public fileops::Observer {
+public:
+    explicit FileProgress(Job &job) : job_(job) {}
+    bool cancelRequested() override { return job_.cancel.load(); }
+    void onProgress(uint64_t done, uint64_t total, const std::string &current) override
+    {
+        job_.progress(done, total, baseName(current));
+    }
+
+private:
+    Job &job_;
+};
+
+class ArchiveProgress : public archives::Observer {
+public:
+    ArchiveProgress(Job &job, uint64_t total) : job_(job), total_(total) {}
+    bool cancelRequested() override { return job_.cancel.load(); }
+    void onProgress(const archives::Progress &p) override
+    {
+        job_.progress(p.bytes, total_, baseName(p.current));
+    }
+
+private:
+    Job &job_;
+    uint64_t total_;
+};
+
+// ---------------------------------------------------------------- settings
+
+struct Settings {
+    std::string language = "auto"; // auto, pt, en
+    bool showHidden = false;
+    int sort = 0; // fs::SortOrder
+    bool warnInstall = true;
+
+    std::string file() const { return platform::dataFolder() + "/settings.ini"; }
+
+    void load()
+    {
+        std::string data;
+        if (!fs::readFile(file(), data)) {
+            return;
+        }
+        std::istringstream lines(data);
+        std::string line;
+        while (std::getline(lines, line)) {
+            const size_t eq = line.find('=');
+            if (eq == std::string::npos) {
+                continue;
+            }
+            const std::string key = line.substr(0, eq), value = line.substr(eq + 1);
+            if (key == "language") language = value;
+            if (key == "hidden") showHidden = value == "1";
+            if (key == "sort") sort = std::max(0, std::min(3, std::atoi(value.c_str())));
+            if (key == "warn_install") warnInstall = value != "0";
+        }
+    }
+    void save() const
+    {
+        fs::makeDirectories(platform::dataFolder());
+        fs::writeFile(file(), "language=" + language + "\nhidden=" +
+                                  (showHidden ? "1" : "0") + "\nsort=" +
+                                  std::to_string(sort) + "\nwarn_install=" +
+                                  (warnInstall ? "1" : "0") + "\n");
+    }
+    void applyLanguage() const
+    {
+        portuguese = language == "pt" ||
+                     (language == "auto" && platform::systemLanguage() == "pt");
+    }
+};
+
+// ---------------------------------------------------------------- overlays
+
+struct Dialog {
+    bool open = false;
+    std::string title, body, icon;
+    Color iconColor = pal::Accent;
+    std::vector<std::string> buttons;
+    int focus = 0;
+    std::function<void(int)> done; // the button chosen, -1 for back
+};
+
+struct MenuItem {
+    std::string label, icon;
+    bool enabled = true;
+    std::function<void()> run;
+};
+
+struct Menu {
+    bool open = false;
+    std::string title;
+    std::vector<MenuItem> items;
+    int focus = 0;
+    float slide = 0; // 0 hidden .. 1 shown
+};
+
+struct Toast {
+    std::string text;
+    bool good = true;
+    double until = 0;
+};
+
+enum class Screen { Home, Files, Downloads, Receive, Install, Organize, Settings, About };
+
+struct Tile {
+    Screen screen;
+    const char *icon;
+    const char *en, *pt;
+    const char *aboutEn, *aboutPt;
+};
+
+const Tile Tiles[] = {
+    {Screen::Files, "folder-open", "Files", "Arquivos",
+     "Browse every partition: copy, move, rename, delete, extract archives and install VPKs.",
+     "Navegue por todas as partições: copie, mova, renomeie, apague, extraia arquivos e instale VPKs."},
+    {Screen::Downloads, "download", "Downloads", "Downloads",
+     "Type a link on the Vita or send one from the page. Queue and history.",
+     "Digite um link no Vita ou envie pela página. Fila e histórico."},
+    {Screen::Receive, "wifi", "Receive", "Receber",
+     "Open the address on a computer or phone and drag files onto the page.",
+     "Abra o endereço no computador ou celular e arraste arquivos para a página."},
+    {Screen::Install, "package", "Install VPK", "Instalar VPK",
+     "Every VPK found on the memory card, ready to install.",
+     "Todos os VPKs encontrados no cartão, prontos para instalar."},
+    {Screen::Organize, "wand-sparkles", "Auto Organize", "Auto Organizar",
+     "Loose files, empty folders, and ports missing their data.",
+     "Arquivos soltos, pastas vazias e ports sem seus dados."},
+    {Screen::Settings, "settings", "Settings", "Ajustes",
+     "Language, hidden files, sorting and install warnings.",
+     "Idioma, arquivos ocultos, ordenação e avisos de instalação."},
+    {Screen::About, "info", "About", "Sobre",
+     "Version, credits and licenses.", "Versão, créditos e licenças."},
+};
+constexpr int TileCount = sizeof(Tiles) / sizeof(Tiles[0]);
+
+const Tile &tileOf(Screen screen)
+{
+    for (const Tile &tile : Tiles) {
+        if (tile.screen == screen) {
+            return tile;
+        }
+    }
+    return Tiles[0];
+}
+
+struct FoundVpk {
+    std::string path;
+    uint64_t size = 0;
+};
+
+struct OrgRow {
+    std::string header; // a section title, when not empty
+    int finding = -1;
+};
+
+} // namespace
+
+// ================================================================ state
+
+struct App::State {
+    Gfx &g;
+    app::Service &service;
+    Input input;
+    Settings settings;
+    double now = 0;
+    bool quit = false;
+
+    Screen screen = Screen::Home;
+    int homeFocus = 0;
+    float homeAnim[TileCount] = {};
+
+    Dialog dialog;
+    Menu menu;
+    Toast toast;
+    std::unique_ptr<Job> job;
+    float jobShown = 0;
+
+    // The system keyboard, while it is open.
+    bool typing = false;
+    std::function<void(const std::string &)> typed;
+
+    // Files
+    std::string cwd; // "" lists the partitions
+    std::vector<fs::Entry> entries;
+    std::vector<platform::Partition> parts;
+    int fileFocus = 0;
+    float fileScroll = 0;
+    std::set<std::string> marks;
+    std::map<std::string, int> rememberedFocus;
+    std::vector<std::string> clipboard;
+    bool clipboardCut = false;
+    std::map<std::string, vpk::Info> vpkInfo;
+    std::map<std::string, std::string> vpkError;
+    double focusSince = 0;
+    std::string focusedPath;
+
+    // Downloads
+    int downloadTab = 0; // 0 queue, 1 history
+    int downloadFocus = 0;
+    float downloadScroll = 0;
+
+    // Install
+    std::vector<FoundVpk> found;
+    int installFocus = 0;
+    float installScroll = 0;
+
+    // Organize
+    bool organized = false;
+    organize::Report report;
+    std::vector<OrgRow> orgRows;
+    int orgFocus = 0;
+    float orgScroll = 0;
+
+    // Settings
+    int settingsFocus = 0;
+
+    // Cached for the top bar and the home screen.
+    std::string ip;
+    std::string clock;
+    double lastPoll = -10;
+
+    State(Gfx &gfx, app::Service &svc) : g(gfx), service(svc)
+    {
+        settings.load();
+        settings.applyLanguage();
+    }
+
+    // ------------------------------------------------------------ actions
+
+    uint32_t confirmButton() const
+    {
+        return platform::circleConfirms() ? Button::Circle : Button::Cross;
+    }
+    uint32_t backButton() const
+    {
+        return platform::circleConfirms() ? Button::Cross : Button::Circle;
+    }
+    bool pressed(uint32_t bit) const { return (input.pressed & bit) != 0; }
+    bool repeated(uint32_t bit) const { return (input.repeated & bit) != 0; }
+
+    void say(const std::string &text, bool good = true)
+    {
+        toast.text = text;
+        toast.good = good;
+        toast.until = now + 3.2;
+    }
+
+    void ask(const std::string &title, const std::string &body,
+             std::vector<std::string> buttons, std::function<void(int)> done,
+             const std::string &icon = "", Color iconColor = pal::Accent)
+    {
+        dialog = Dialog();
+        dialog.open = true;
+        dialog.title = title;
+        dialog.body = body;
+        dialog.buttons = std::move(buttons);
+        dialog.done = std::move(done);
+        dialog.icon = icon;
+        dialog.iconColor = iconColor;
+    }
+
+    void tell(const std::string &title, const std::string &body, bool good)
+    {
+        ask(title, body, {L("OK", "OK")}, nullptr, good ? "circle-check" : "circle-x",
+            good ? pal::Good : pal::Bad);
+    }
+
+    void openMenu(const std::string &title, std::vector<MenuItem> items)
+    {
+        menu.open = true;
+        menu.title = title;
+        menu.items = std::move(items);
+        menu.focus = 0;
+        while (menu.focus < static_cast<int>(menu.items.size()) &&
+               !menu.items[menu.focus].enabled) {
+            ++menu.focus;
+        }
+        if (menu.focus >= static_cast<int>(menu.items.size())) {
+            menu.focus = 0;
+        }
+    }
+
+    void type(const std::string &title, const std::string &initial,
+              platform::Keyboard kind, std::function<void(const std::string &)> done)
+    {
+        if (platform::startTextInput(title, initial, kind)) {
+            typing = true;
+            typed = std::move(done);
+        } else {
+            say(L("The keyboard did not open.", "O teclado não abriu."), false);
+        }
+    }
+
+    void run(const std::string &title, std::function<void(Job &)> work,
+             std::function<void(Job &)> after, bool cancellable = true)
+    {
+        if (job) {
+            return;
+        }
+        job.reset(new Job());
+        job->title = title;
+        job->cancellable = cancellable;
+        job->work = std::move(work);
+        job->after = std::move(after);
+        job->start();
+    }
+
+    void go(Screen next)
+    {
+        screen = next;
+        if (next == Screen::Files) {
+            reload();
+        } else if (next == Screen::Install) {
+            findVpks();
+        } else if (next == Screen::Downloads) {
+            downloadFocus = 0;
+        }
+    }
+
+    // ------------------------------------------------------------ files
+
+    std::string prettyPath(const std::string &path) const
+    {
+        if (path.empty()) {
+            return L("All storage", "Todos os armazenamentos");
+        }
+        for (const platform::Partition &part : parts) {
+            if (path.compare(0, part.path.size(), part.path) == 0) {
+                std::string rest = path.substr(part.path.size());
+                if (!rest.empty() && rest[0] == '/') {
+                    rest.erase(0, 1);
+                }
+                return part.name + rest;
+            }
+        }
+        return path;
+    }
+
+    std::string parentOf(const std::string &path) const
+    {
+        for (const platform::Partition &part : parts) {
+            if (path == part.path) {
+                return "";
+            }
+        }
+        const size_t slash = path.find_last_of('/');
+        if (slash == std::string::npos) {
+            return "";
+        }
+        std::string parent = path.substr(0, slash);
+        for (const platform::Partition &part : parts) {
+            if (parent + "/" == part.path || parent == part.path ||
+                parent + ":" == part.path) {
+                return part.path;
+            }
+        }
+        return parent.empty() || parent.back() == ':' ? parent : parent;
+    }
+
+    int fileCount() const
+    {
+        return cwd.empty() ? static_cast<int>(parts.size())
+                           : static_cast<int>(entries.size());
+    }
+
+    std::string pathAt(int index) const
+    {
+        if (index < 0 || index >= fileCount()) {
+            return "";
+        }
+        return cwd.empty() ? parts[index].path : join(cwd, entries[index].name);
+    }
+
+    void reload(const std::string &focusName = "")
+    {
+        parts = platform::partitions();
+        entries.clear();
+        if (!cwd.empty()) {
+            bool ok = false;
+            entries = fs::listEntries(cwd, &ok, settings.showHidden, true);
+            if (!ok) {
+                say(L("This folder could not be opened.", "Esta pasta não pôde ser aberta."),
+                    false);
+            }
+            fs::sortEntries(entries, static_cast<fs::SortOrder>(settings.sort));
+        }
+        if (!focusName.empty()) {
+            for (int i = 0; i < static_cast<int>(entries.size()); ++i) {
+                if (entries[i].name == focusName) {
+                    fileFocus = i;
+                }
+            }
+        }
+        fileFocus = std::max(0, std::min(fileFocus, fileCount() - 1));
+        for (auto it = marks.begin(); it != marks.end();) {
+            it = fileops::exists(*it) ? std::next(it) : marks.erase(it);
+        }
+    }
+
+    void enter(const std::string &path)
+    {
+        rememberedFocus[cwd] = fileFocus;
+        cwd = path;
+        const auto found = rememberedFocus.find(cwd);
+        fileFocus = found == rememberedFocus.end() ? 0 : found->second;
+        fileScroll = fileFocus * RowHeight;
+        marks.clear();
+        reload();
+    }
+
+    void up()
+    {
+        if (cwd.empty()) {
+            screen = Screen::Home;
+            return;
+        }
+        const std::string from = baseName(cwd);
+        const std::string parent = parentOf(cwd);
+        rememberedFocus[cwd] = fileFocus;
+        cwd = parent;
+        marks.clear();
+        fileFocus = 0;
+        reload(from);
+        if (cwd.empty()) {
+            for (int i = 0; i < static_cast<int>(parts.size()); ++i) {
+                if (from == parts[i].path || prettyPath(from) == parts[i].name) {
+                    fileFocus = i;
+                }
+            }
+        }
+        fileScroll = fileFocus * RowHeight;
+    }
+
+    std::vector<std::string> selection() const
+    {
+        if (!marks.empty()) {
+            return std::vector<std::string>(marks.begin(), marks.end());
+        }
+        const std::string path = pathAt(fileFocus);
+        return path.empty() || cwd.empty() ? std::vector<std::string>()
+                                           : std::vector<std::string>{path};
+    }
+
+    void openFocused()
+    {
+        if (fileCount() == 0) {
+            return;
+        }
+        if (cwd.empty()) {
+            enter(parts[fileFocus].path);
+            return;
+        }
+        const fs::Entry &entry = entries[fileFocus];
+        const std::string path = join(cwd, entry.name);
+        if (entry.folder) {
+            enter(path);
+        } else if (isVpk(entry.name)) {
+            installVpk(path);
+        } else if (isArchive(entry.name)) {
+            extract(path);
+        } else {
+            say(L("Viewers for this file type come in the next version.",
+                  "Visualizadores para este tipo de arquivo vêm na próxima versão."));
+        }
+    }
+
+    std::string freeName(const std::string &folder, const std::string &name) const
+    {
+        std::string target = join(folder, name);
+        if (!fileops::exists(target)) {
+            return target;
+        }
+        const std::string stem = stemOf(name);
+        const std::string ext = name.size() > stem.size() ? name.substr(stem.size()) : "";
+        for (int n = 2; n < 1000; ++n) {
+            target = join(folder, stem + " (" + std::to_string(n) + ")" + ext);
+            if (!fileops::exists(target)) {
+                break;
+            }
+        }
+        return target;
+    }
+
+    void paste()
+    {
+        if (clipboard.empty() || cwd.empty()) {
+            return;
+        }
+        if (readOnlyPath(cwd)) {
+            say(L("This partition belongs to the system and is not changed.",
+                  "Esta partição é do sistema e não é alterada."),
+                false);
+            return;
+        }
+        for (const std::string &source : clipboard) {
+            if (fileops::isInside(cwd, source)) {
+                say(L("A folder cannot go inside itself.",
+                      "Uma pasta não pode ir para dentro dela mesma."),
+                    false);
+                return;
+            }
+        }
+        const std::vector<std::string> sources = clipboard;
+        const bool cut = clipboardCut;
+        const std::string target = cwd;
+        auto partitionName = [](const std::string &path) {
+            return platform::partitionOf(path).name;
+        };
+        run(cut ? L("Moving", "Movendo") : L("Copying", "Copiando"),
+            [sources, cut, target, partitionName, this](Job &job) {
+                uint64_t total = 0;
+                for (const std::string &source : sources) {
+                    total += fileops::measure(source, &job.cancel).bytes;
+                }
+                uint64_t done = 0;
+                FileProgress observer(job);
+                for (const std::string &source : sources) {
+                    if (job.cancel) {
+                        break;
+                    }
+                    const std::string destination = freeName(target, baseName(source));
+                    if (cut && partitionName(source) == partitionName(target)) {
+                        std::string error;
+                        if (!fileops::move(source, destination, error)) {
+                            job.message = error;
+                            return;
+                        }
+                        continue;
+                    }
+                    const auto copied = fileops::copy(source, destination, observer, done, total);
+                    if (copied.status != fileops::Status::Ok) {
+                        job.message = copied.status == fileops::Status::Cancelled
+                                          ? L("Stopped.", "Interrompido.")
+                                          : copied.message;
+                        return;
+                    }
+                    if (cut) {
+                        uint64_t removed = 0;
+                        fileops::remove(source, observer, removed, 0);
+                    }
+                }
+                job.ok = !job.cancel;
+                if (job.cancel) {
+                    job.message = L("Stopped.", "Interrompido.");
+                }
+            },
+            [this, cut](Job &job) {
+                if (job.ok) {
+                    say(cut ? L("Moved.", "Movido.") : L("Copied.", "Copiado."));
+                    if (cut) {
+                        clipboard.clear();
+                    }
+                } else {
+                    tell(L("Not finished", "Não concluído"), job.message, false);
+                }
+                reload();
+            });
+    }
+
+    void remove(std::vector<std::string> paths)
+    {
+        if (paths.empty()) {
+            return;
+        }
+        if (readOnlyPath(paths.front())) {
+            say(L("This partition belongs to the system and is not changed.",
+                  "Esta partição é do sistema e não é alterada."),
+                false);
+            return;
+        }
+        const std::string what =
+            paths.size() == 1 ? "\"" + baseName(paths.front()) + "\""
+                              : std::to_string(paths.size()) + L(" items", " itens");
+        ask(L("Delete?", "Apagar?"),
+            std::string(L("Delete ", "Apagar ")) + what +
+                L("? This cannot be undone.", "? Não dá para desfazer."),
+            {L("Delete", "Apagar"), L("Cancel", "Cancelar")},
+            [this, paths](int choice) {
+                if (choice != 0) {
+                    return;
+                }
+                run(L("Deleting", "Apagando"),
+                    [paths](Job &job) {
+                        uint64_t total = 0;
+                        for (const std::string &p : paths) {
+                            const auto t = fileops::measure(p, &job.cancel);
+                            total += t.files + t.folders + 1;
+                        }
+                        uint64_t done = 0;
+                        FileProgress observer(job);
+                        for (const std::string &p : paths) {
+                            const auto r = fileops::remove(p, observer, done, total);
+                            if (r.status != fileops::Status::Ok) {
+                                job.message = r.status == fileops::Status::Cancelled
+                                                  ? L("Stopped.", "Interrompido.")
+                                                  : r.message;
+                                return;
+                            }
+                        }
+                        job.ok = true;
+                    },
+                    [this](Job &job) {
+                        marks.clear();
+                        if (job.ok) {
+                            say(L("Deleted.", "Apagado."));
+                        } else {
+                            tell(L("Not finished", "Não concluído"), job.message, false);
+                        }
+                        reload();
+                    });
+            },
+            "trash", pal::Bad);
+    }
+
+    void rename(const std::string &path)
+    {
+        if (readOnlyPath(path)) {
+            return;
+        }
+        type(L("New name", "Novo nome"), baseName(path), platform::Keyboard::Text,
+             [this, path](const std::string &name) {
+                 std::string error;
+                 if (name == baseName(path)) {
+                     return;
+                 }
+                 if (!fileops::validName(name, error)) {
+                     tell(L("Name not accepted", "Nome não aceito"), error, false);
+                     return;
+                 }
+                 const std::string target = join(cwd, name);
+                 if (fileops::move(path, target, error)) {
+                     reload(name);
+                     say(L("Renamed.", "Renomeado."));
+                 } else {
+                     tell(L("Not renamed", "Não renomeado"), error, false);
+                 }
+             });
+    }
+
+    void newFolder()
+    {
+        if (cwd.empty() || readOnlyPath(cwd)) {
+            return;
+        }
+        type(L("Folder name", "Nome da pasta"), L("New folder", "Nova pasta"),
+             platform::Keyboard::Text, [this](const std::string &name) {
+                 std::string error;
+                 if (!fileops::validName(name, error)) {
+                     tell(L("Name not accepted", "Nome não aceito"), error, false);
+                     return;
+                 }
+                 if (fs::makeDirectories(join(cwd, name))) {
+                     reload(name);
+                 } else {
+                     tell(L("Not created", "Não criada"),
+                          L("The folder could not be made.", "A pasta não pôde ser criada."),
+                          false);
+                 }
+             });
+    }
+
+    void extract(const std::string &path)
+    {
+        const std::string folder = freeName(parentOf(path), stemOf(baseName(path)));
+        ask(L("Extract?", "Extrair?"),
+            std::string(L("Extract \"", "Extrair \"")) + baseName(path) +
+                L("\" into the folder \"", "\" na pasta \"") + baseName(folder) + "\"?",
+            {L("Extract", "Extrair"), L("Cancel", "Cancelar")},
+            [this, path, folder](int choice) {
+                if (choice != 0) {
+                    return;
+                }
+                run(L("Extracting", "Extraindo"),
+                    [path, folder](Job &job) {
+                        archives::Listing listing;
+                        std::string error;
+                        if (!archives::read(path, archives::Scan::Full, listing, error)) {
+                            job.message = error.empty() ? L("Stopped.", "Interrompido.") : error;
+                            return;
+                        }
+                        const int64_t free = platform::freeSpace(folder);
+                        if (free >= 0 && listing.totalSize > static_cast<uint64_t>(free)) {
+                            job.message = L("Not enough free space.", "Espaço livre insuficiente.");
+                            return;
+                        }
+                        fs::makeDirectories(folder);
+                        ArchiveProgress observer(job, listing.totalSize);
+                        archives::Options options;
+                        const auto result =
+                            archives::extract(path, listing, folder + "/", options, observer);
+                        job.ok = result.ok;
+                        job.message = result.cancelled ? L("Stopped.", "Interrompido.")
+                                                       : result.message;
+                    },
+                    [this, folder](Job &job) {
+                        if (job.ok) {
+                            say(L("Extracted.", "Extraído."));
+                            reload(baseName(folder));
+                        } else {
+                            tell(L("Not extracted", "Não extraído"), job.message, false);
+                            reload();
+                        }
+                    });
+            },
+            "file-archive");
+    }
+
+    void properties(const std::string &path)
+    {
+        run(L("Measuring", "Calculando"),
+            [path](Job &job) {
+                const auto totals = fileops::measure(path, &job.cancel);
+                char text[256];
+                std::snprintf(text, sizeof(text), "%s\n%llu %s, %llu %s",
+                              sizeText(totals.bytes).c_str(),
+                              static_cast<unsigned long long>(totals.files),
+                              L("files", "arquivos"),
+                              static_cast<unsigned long long>(totals.folders),
+                              L("folders", "pastas"));
+                job.message = text;
+                job.ok = true;
+            },
+            [this, path](Job &job) {
+                ask(baseName(path), job.message + "\n" + prettyPath(path), {L("OK", "OK")},
+                    nullptr, "info");
+            });
+    }
+
+    void fileOptions()
+    {
+        const bool atRoot = cwd.empty();
+        const bool system = !atRoot && readOnlyPath(cwd);
+        const std::string path = pathAt(fileFocus);
+        const bool hasItem = !atRoot && !path.empty();
+        const bool folder = hasItem && entries[fileFocus].folder;
+        const auto chosen = selection();
+        std::vector<MenuItem> items;
+        if (hasItem && !folder && isVpk(path)) {
+            items.push_back({L("Install", "Instalar"), "package", !system,
+                             [this, path] { installVpk(path); }});
+        }
+        if (hasItem && !folder && isArchive(path)) {
+            items.push_back({L("Extract here", "Extrair aqui"), "file-archive", !system,
+                             [this, path] { extract(path); }});
+        }
+        items.push_back({L("Copy", "Copiar"), "copy", !chosen.empty(), [this, chosen] {
+                             clipboard = chosen;
+                             clipboardCut = false;
+                             marks.clear();
+                             say(std::to_string(chosen.size()) +
+                                 L(" copied — open a folder and Paste.",
+                                   " copiado(s) — abra uma pasta e Cole."));
+                         }});
+        items.push_back({L("Cut", "Recortar"), "scissors", !chosen.empty() && !system,
+                         [this, chosen] {
+                             clipboard = chosen;
+                             clipboardCut = true;
+                             marks.clear();
+                             say(std::to_string(chosen.size()) +
+                                 L(" cut — open a folder and Paste.",
+                                   " recortado(s) — abra uma pasta e Cole."));
+                         }});
+        items.push_back({std::string(L("Paste", "Colar")) +
+                             (clipboard.empty() ? "" : " (" + std::to_string(clipboard.size()) + ")"),
+                         "clipboard-paste", !clipboard.empty() && !atRoot && !system,
+                         [this] { paste(); }});
+        items.push_back({L("Rename", "Renomear"), "pencil", hasItem && !system,
+                         [this, path] { rename(path); }});
+        items.push_back({L("Delete", "Apagar"), "trash", !chosen.empty() && !system,
+                         [this, chosen] { remove(chosen); }});
+        items.push_back({L("New folder", "Nova pasta"), "folder-plus", !atRoot && !system,
+                         [this] { newFolder(); }});
+        items.push_back({marks.empty() ? L("Mark all", "Marcar tudo")
+                                       : L("Unmark all", "Desmarcar tudo"),
+                         "square-check", !atRoot, [this] {
+                             if (marks.empty()) {
+                                 for (const fs::Entry &e : entries) {
+                                     marks.insert(join(cwd, e.name));
+                                 }
+                             } else {
+                                 marks.clear();
+                             }
+                         }});
+        items.push_back({L("Properties", "Propriedades"), "info", hasItem,
+                         [this, path] { properties(path); }});
+        items.push_back({settings.showHidden ? L("Hide hidden files", "Esconder ocultos")
+                                             : L("Show hidden files", "Mostrar ocultos"),
+                         "layers", true, [this] {
+                             settings.showHidden = !settings.showHidden;
+                             settings.save();
+                             reload();
+                         }});
+        static const char *const sortEn[] = {"name", "size", "date", "type"};
+        static const char *const sortPt[] = {"nome", "tamanho", "data", "tipo"};
+        items.push_back({std::string(L("Sort by: ", "Ordenar por: ")) +
+                             L(sortEn[settings.sort], sortPt[settings.sort]),
+                         "list-checks", true, [this] {
+                             settings.sort = (settings.sort + 1) % 4;
+                             settings.save();
+                             const std::string keep =
+                                 fileFocus < static_cast<int>(entries.size()) ? entries[fileFocus].name : "";
+                             reload(keep);
+                         }});
+        openMenu(L("Options", "Opções"), items);
+    }
+
+    // ------------------------------------------------------------ install
+
+    void inspectLater(const std::string &path)
+    {
+        if (path != focusedPath) {
+            focusedPath = path;
+            focusSince = now;
+        }
+    }
+
+    void inspectIfDue()
+    {
+        if (focusedPath.empty() || !isVpk(focusedPath) || now - focusSince < 0.35 ||
+            vpkInfo.count(focusedPath) || vpkError.count(focusedPath)) {
+            return;
+        }
+        vpk::Info info;
+        std::string error;
+        if (vpk::inspect(focusedPath, platform::dataFolder() + "/scratch", info, error)) {
+            vpkInfo[focusedPath] = info;
+        } else {
+            vpkError[focusedPath] = error;
+        }
+    }
+
+    std::string pkgFolder() const { return join(platform::mainRoot(), "data/pkg"); }
+
+    void installVpk(const std::string &path)
+    {
+        vpk::Info info;
+        std::string error;
+        if (!vpk::inspect(path, platform::dataFolder() + "/scratch", info, error)) {
+            tell(L("Not a Vita app", "Não é um app de Vita"), error, false);
+            return;
+        }
+        vpkInfo[path] = info;
+        std::string body = info.title + "\n" + info.titleId + "  ·  " +
+                           L("version ", "versão ") + info.version + "  ·  " +
+                           sizeText(info.unpackedSize);
+        if (platform::appInstalled(info.titleId)) {
+            body += L("\nAlready installed: it will be updated, keeping its data.",
+                      "\nJá instalado: será atualizado, mantendo os dados.");
+        }
+        const bool warn = info.extendedPermissions && settings.warnInstall;
+        if (warn) {
+            body += L("\n\nThis app asks for extended system access. Install it only "
+                      "if it comes from someone you trust.",
+                      "\n\nEste app pede acesso estendido ao sistema. Instale só se "
+                      "vier de alguém em quem você confia.");
+        }
+        ask(L("Install this app?", "Instalar este app?"), body,
+            {L("Install", "Instalar"), L("Cancel", "Cancelar")},
+            [this, path](int choice) {
+                if (choice != 0) {
+                    return;
+                }
+                const std::string work = pkgFolder();
+                auto installed = std::make_shared<vpk::Info>();
+                run(L("Installing", "Instalando"),
+                    [path, work, installed](Job &job) {
+                        vpk::Progress progress;
+                        progress.cancel = &job.cancel;
+                        progress.report = [&job](const std::string &step, uint64_t done,
+                                                 uint64_t total) {
+                            job.progress(done, total,
+                                         step == "install"
+                                             ? L("Handing over to the system…",
+                                                 "Entregando ao sistema…")
+                                             : L("Unpacking…", "Descompactando…"));
+                        };
+                        job.ok = vpk::install(path, work, *installed, progress, job.message);
+                    },
+                    [this, path, installed](Job &job) {
+                        if (!job.ok) {
+                            tell(L("Not installed", "Não instalado"), translated(job.message), false);
+                            return;
+                        }
+                        ask(L("Installed", "Instalado"),
+                            "\"" + installed->title + "\"" +
+                                L(" is on the LiveArea. Delete the VPK file to free space?",
+                                  " já está na LiveArea. Apagar o arquivo VPK para liberar espaço?"),
+                            {L("Keep", "Manter"), L("Delete VPK", "Apagar VPK")},
+                            [this, path](int choice) {
+                                if (choice == 1) {
+                                    fs::removeFile(path);
+                                    say(L("VPK deleted.", "VPK apagado."));
+                                    if (screen == Screen::Files) {
+                                        reload();
+                                    }
+                                    findVpks();
+                                }
+                            },
+                            "circle-check", pal::Good);
+                    },
+                    false);
+            },
+            warn ? "triangle-exclamation-point" : "package", warn ? pal::Warn : pal::Accent);
+    }
+
+    void findVpks()
+    {
+        found.clear();
+        std::vector<std::string> folders;
+        for (const platform::Partition &part : platform::partitions()) {
+            if (readOnlyPath(part.name)) {
+                continue;
+            }
+            folders.push_back(part.path);
+            folders.push_back(join(part.path, "vpk"));
+            folders.push_back(join(part.path, "download"));
+            folders.push_back(join(part.path, "downloads"));
+        }
+        std::set<std::string> seen;
+        for (const std::string &folder : folders) {
+            bool ok = false;
+            for (const fs::Entry &e : fs::listEntries(folder, &ok, false, false)) {
+                const std::string path = join(folder, e.name);
+                if (!e.folder && isVpk(e.name) && seen.insert(path).second) {
+                    found.push_back({path, e.size > 0 ? static_cast<uint64_t>(e.size) : 0});
+                }
+            }
+        }
+        installFocus = std::min(installFocus, std::max(0, static_cast<int>(found.size()) - 1));
+    }
+
+    // ------------------------------------------------------------ organize
+
+    void buildOrgRows()
+    {
+        orgRows.clear();
+        const struct {
+            organize::Kind kind;
+            const char *en, *pt;
+        } sections[] = {
+            {organize::Kind::LooseFile, "Loose files", "Arquivos soltos"},
+            {organize::Kind::EmptyFolder, "Empty folders", "Pastas vazias"},
+            {organize::Kind::MissingData, "Ports missing their data", "Ports sem os dados"},
+            {organize::Kind::EmptyData, "Ports with an empty data folder",
+             "Ports com a pasta de dados vazia"},
+        };
+        for (const auto &section : sections) {
+            const size_t count = report.count(section.kind);
+            if (count == 0) {
+                continue;
+            }
+            orgRows.push_back({std::string(L(section.en, section.pt)) + " (" +
+                                   std::to_string(count) + ")",
+                               -1});
+            for (int i = 0; i < static_cast<int>(report.findings.size()); ++i) {
+                if (report.findings[i].kind == section.kind) {
+                    orgRows.push_back({"", i});
+                }
+            }
+        }
+        orgFocus = 0;
+        while (orgFocus < static_cast<int>(orgRows.size()) && orgRows[orgFocus].finding < 0) {
+            ++orgFocus;
+        }
+    }
+
+    void scanOrganize()
+    {
+        auto result = std::make_shared<organize::Report>();
+        run(L("Analyzing", "Analisando"),
+            [result](Job &job) {
+                *result = organize::scan(
+                    platform::mainRoot(),
+                    [&job](const std::string &step, unsigned done, unsigned total) {
+                        job.progress(done, total,
+                                     step == "apps"    ? L("Checking apps…", "Verificando apps…")
+                                     : step == "files" ? L("Loose files…", "Arquivos soltos…")
+                                                       : L("Empty folders…", "Pastas vazias…"));
+                    },
+                    &job.cancel);
+                job.ok = !job.cancel;
+            },
+            [this, result](Job &job) {
+                if (!job.ok) {
+                    return;
+                }
+                report = *result;
+                organized = true;
+                buildOrgRows();
+            });
+    }
+
+    void applyOrganize()
+    {
+        size_t chosen = 0;
+        for (const auto &f : report.findings) {
+            if (f.selected && (f.kind == organize::Kind::LooseFile ||
+                               f.kind == organize::Kind::EmptyFolder)) {
+                ++chosen;
+            }
+        }
+        if (chosen == 0) {
+            say(L("Nothing selected to change.", "Nada selecionado para mudar."), false);
+            return;
+        }
+        ask(L("Organize now?", "Organizar agora?"),
+            std::to_string(chosen) +
+                L(" changes: loose files are moved and empty folders deleted.",
+                  " mudanças: arquivos soltos são movidos e pastas vazias apagadas."),
+            {L("Organize", "Organizar"), L("Cancel", "Cancelar")},
+            [this](int choice) {
+                if (choice != 0) {
+                    return;
+                }
+                const organize::Report copy = report;
+                auto applied = std::make_shared<organize::Applied>();
+                run(L("Organizing", "Organizando"),
+                    [copy, applied](Job &job) {
+                        *applied = organize::apply(copy);
+                        job.ok = applied->failed.empty();
+                    },
+                    [this, applied](Job &) {
+                        say(std::to_string(applied->moved) + L(" moved, ", " movido(s), ") +
+                                std::to_string(applied->removed) + L(" deleted", " apagada(s)") +
+                                (applied->failed.empty()
+                                     ? ""
+                                     : ", " + std::to_string(applied->failed.size()) +
+                                           L(" failed", " falharam")),
+                            applied->failed.empty());
+                        scanOrganize();
+                    },
+                    false);
+            },
+            "wand-sparkles");
+    }
+
+    // ------------------------------------------------------------ drawing
+
+    void drawTopBar(const std::string &title)
+    {
+        if (screen == Screen::Home) {
+            g.image("brand/logo-icon.png", 30, 14, 42, 29);
+            g.text("EXP VITA", 80, 17, Heading, pal::Text);
+        } else {
+            g.icon(tileOf(screen).icon, 30, 16, 26, pal::Text);
+            g.text(title, 66, 16, Heading, pal::Text);
+        }
+        float x = Gfx::Width - 30;
+        x -= g.text(clock, x, 18, BodyStrong, pal::Text, Align::Right);
+        x -= 22;
+        const bool online = !ip.empty();
+        x -= g.text(online ? ip : L("No Wi-Fi", "Sem Wi-Fi"), x, 19, Small,
+                    online ? pal::Muted : pal::Bad, Align::Right);
+        g.icon("wifi", x - 26, 17, 20, online ? pal::Muted : pal::Bad);
+        app::Activity active;
+        if (service.current(active) && active.total > 0) {
+            const int pct = static_cast<int>(active.done * 100 / active.total);
+            const float bx = x - 26 - 30 - 70;
+            g.icon("download", bx, 17, 20, pal::Accent);
+            g.text(std::to_string(pct) + "%", bx + 26, 19, SmallStrong, pal::Accent);
+        }
+    }
+
+    struct Hint {
+        uint32_t button;
+        std::string label;
+    };
+
+    void drawGlyph(uint32_t button, float x, float y)
+    {
+        g.round(x, y, 26, 26, 13, rgb(255, 255, 255, 34));
+        const char *icon = button == Button::Cross      ? "x"
+                           : button == Button::Circle   ? "circle"
+                           : button == Button::Triangle ? "triangle"
+                           : button == Button::Square   ? "square"
+                                                        : nullptr;
+        if (icon != nullptr) {
+            g.icon(icon, x + 5, y + 5, 16, pal::Text);
+        } else {
+            const char *label = button == Button::L ? "L" : button == Button::R ? "R"
+                                                         : button == Button::Start ? "ST" : "SE";
+            g.text(label, x + 13, y + 4, SmallStrong, pal::Text, Align::Center);
+        }
+    }
+
+    void drawHints(const std::vector<Hint> &hints)
+    {
+        float x = Gfx::Width - 30;
+        for (auto it = hints.rbegin(); it != hints.rend(); ++it) {
+            const int w = g.textWidth(it->label, Small);
+            x -= w;
+            g.text(it->label, x, 515, Small, pal::Muted);
+            x -= 32;
+            drawGlyph(it->button, x, 511);
+            x -= 22;
+        }
+    }
+
+    void focusBox(float x, float y, float w, float h, float radius)
+    {
+        g.glow(x, y, w, h, radius, pal::Accent, 10);
+        g.round(x, y, w, h, radius, rgb(255, 255, 255, 30));
+        g.outline(x, y, w, h, radius, 2, rgb(255, 255, 255, 235));
+    }
+
+    // A scrolling list: draws rows [first, last) around focus.
+    void drawList(int count, int focus, float &scroll, float x, float y, float w, float h,
+                  const std::function<void(int, float, float, float, bool)> &row)
+    {
+        const float target = std::max(0.0f, std::min(focus * RowHeight - h / 2 + RowHeight / 2,
+                                                       count * RowHeight - h));
+        scroll = approach(scroll, std::max(0.0f, target), 1.0 / 60);
+        SDL_Rect clip{static_cast<int>(x - 14), static_cast<int>(y - 2),
+                      static_cast<int>(w + 28), static_cast<int>(h + 4)};
+        SDL_RenderSetClipRect(g.renderer(), &clip);
+        const int first = std::max(0, static_cast<int>(scroll / RowHeight) - 1);
+        const int last = std::min(count, first + static_cast<int>(h / RowHeight) + 3);
+        for (int i = first; i < last; ++i) {
+            const float ry = y + i * RowHeight - scroll;
+            if (i == focus) {
+                focusBox(x, ry + 2, w, RowHeight - 4, 12);
+            }
+            row(i, x, ry, w, i == focus);
+        }
+        SDL_RenderSetClipRect(g.renderer(), nullptr);
+        if (count * RowHeight > h) {
+            const float trackH = h - 8;
+            const float thumbH = std::max(24.0f, trackH * h / (count * RowHeight));
+            const float thumbY = y + 4 + (trackH - thumbH) * scroll /
+                                             std::max(1.0f, count * RowHeight - h);
+            g.round(x + w + 8, y + 4, 4, trackH, 2, rgb(255, 255, 255, 20));
+            g.round(x + w + 8, thumbY, 4, thumbH, 2, rgb(255, 255, 255, 110));
+        }
+    }
+
+    void card(float x, float y, float w, float h)
+    {
+        g.round(x, y, w, h, 18, pal::Card);
+    }
+
+    void drawPartitionUsage(const platform::Partition &part, float x, float y, float w)
+    {
+        g.icon("hard-drive", x, y, 22, pal::Muted);
+        g.text(part.name, x + 32, y + 1, BodyStrong, pal::Text);
+        g.text(part.label, x + 32 + g.textWidth(part.name, BodyStrong) + 10, y + 3, Small,
+               pal::Muted);
+        if (part.totalBytes > 0) {
+            const float used = 1.0f - float(part.freeBytes) / float(part.totalBytes);
+            g.bar(x, y + 32, w, 6, used, rgb(255, 255, 255, 30),
+                  used > 0.9f ? pal::Warn : pal::Accent);
+            g.text(sizeText(part.freeBytes) + L(" free of ", " livres de ") +
+                       sizeText(part.totalBytes),
+                   x, y + 44, Tiny, pal::Faint);
+        }
+    }
+
+    // ------------------------------------------------------------ home
+
+    void homeInput()
+    {
+        if (repeated(Button::Left) && homeFocus > 0) {
+            --homeFocus;
+        }
+        if (repeated(Button::Right) && homeFocus < TileCount - 1) {
+            ++homeFocus;
+        }
+        if (pressed(confirmButton())) {
+            go(Tiles[homeFocus].screen);
+        }
+        if (pressed(Button::Start)) {
+            ask(L("Close EXP VITA?", "Fechar o EXP VITA?"),
+                L("Files stop arriving once it is closed.",
+                  "Os arquivos param de chegar quando ele fecha."),
+                {L("Close", "Fechar"), L("Cancel", "Cancelar")},
+                [this](int choice) { quit = choice == 0; }, "x");
+        }
+    }
+
+    void drawHome()
+    {
+        drawTopBar("");
+        // The tiles: the one with the focus is bigger and lit.
+        const float small = 92, big = 122, gap = 18;
+        float x = 40;
+        const float rowY = 78;
+        for (int i = 0; i < TileCount; ++i) {
+            homeAnim[i] = approach(homeAnim[i], i == homeFocus ? 1.0f : 0.0f, 1.0 / 60, 14);
+            const float size = small + (big - small) * homeAnim[i];
+            const float ty = rowY + (big - size) / 2;
+            if (i == homeFocus) {
+                g.glow(x, ty, size, size, 22, pal::Accent, 14);
+            }
+            g.round(x, ty, size, size, 22,
+                    rgb(255, 255, 255, static_cast<uint8_t>(22 + 26 * homeAnim[i])));
+            if (i == homeFocus) {
+                g.outline(x, ty, size, size, 22, 3, rgb(255, 255, 255, 240));
+            }
+            const float iconSize = size * 0.46f;
+            g.icon(Tiles[i].icon, x + (size - iconSize) / 2, ty + (size - iconSize) / 2,
+                   iconSize, i == homeFocus ? pal::Text : pal::Muted);
+            x += size + gap;
+        }
+
+        const Tile &tile = Tiles[homeFocus];
+        const float heroY = 236;
+        g.text(L(tile.en, tile.pt), 40, heroY, Title, pal::Text);
+        g.paragraph(L(tile.aboutEn, tile.aboutPt), 40, heroY + 50, Body, pal::Muted, 430, 3);
+
+        // The pill button, like the console's "Play".
+        const std::string open = L("Open", "Abrir");
+        const float pw = g.textWidth(open, BodyStrong) + 64;
+        g.glow(40, 412, pw, 46, 23, rgb(255, 255, 255), 8);
+        g.round(40, 412, pw, 46, 23, rgb(255, 255, 255));
+        g.text(open, 40 + pw / 2, 423, BodyStrong, rgb(10, 20, 40), Align::Center);
+
+        // What the tile has to say, on the right.
+        const float cx = 520, cy = heroY - 6, cw = 400, ch = 236;
+        card(cx, cy, cw, ch);
+        drawHomeCard(tile.screen, cx + 24, cy + 22, cw - 48, ch - 44);
+
+        drawHints({{confirmButton(), L("Open", "Abrir")}, {Button::Start, L("Close", "Fechar")}});
+    }
+
+    void drawHomeCard(Screen which, float x, float y, float w, float h)
+    {
+        switch (which) {
+        case Screen::Files: {
+            if (parts.empty()) {
+                parts = platform::partitions();
+            }
+            float py = y;
+            for (const platform::Partition &part : parts) {
+                if (readOnlyPath(part.name) || py > y + h - 60) {
+                    continue;
+                }
+                drawPartitionUsage(part, x, py, w);
+                py += 70;
+            }
+            break;
+        }
+        case Screen::Downloads: {
+            app::Activity active;
+            if (service.current(active)) {
+                g.text(L("Downloading", "Baixando"), x, y, SmallStrong, pal::Accent);
+                g.text(active.name, x, y + 24, BodyStrong, pal::Text, Align::Left, int(w));
+                const float part = active.total > 0 ? float(active.done) / active.total : 0;
+                g.bar(x, y + 58, w, 8, part, rgb(255, 255, 255, 30), pal::Accent);
+                g.text(sizeText(active.done) +
+                           (active.total > 0 ? " / " + sizeText(active.total) : ""),
+                       x, y + 74, Small, pal::Muted);
+            } else {
+                g.text(L("Nothing downloading now", "Nada baixando agora"), x, y, Body,
+                       pal::Muted);
+            }
+            const auto history = service.history();
+            float hy = y + 112;
+            g.text(L("Recent", "Recentes"), x, hy, SmallStrong, pal::Faint);
+            hy += 26;
+            for (size_t i = 0; i < history.size() && i < 3; ++i) {
+                g.icon(history[i].ok ? "circle-check" : "circle-x", x, hy + 1, 18,
+                       history[i].ok ? pal::Good : pal::Bad);
+                g.text(history[i].name, x + 28, hy, Small, pal::Text, Align::Left, int(w - 28));
+                hy += 26;
+            }
+            if (history.empty()) {
+                g.text(L("No downloads yet.", "Nenhum download ainda."), x, hy, Small,
+                       pal::Faint);
+            }
+            break;
+        }
+        case Screen::Receive: {
+            const std::string url = address();
+            if (url.empty()) {
+                g.icon("wifi", x, y, 40, pal::Bad);
+                g.paragraph(L("Connect the Vita to Wi-Fi to receive files.",
+                              "Conecte o Vita ao Wi-Fi para receber arquivos."),
+                            x, y + 56, Body, pal::Muted, int(w), 3);
+                break;
+            }
+            g.qr(url, x, y, 150);
+            g.text(L("Address", "Endereço"), x + 170, y + 4, SmallStrong, pal::Faint);
+            g.paragraph(url, x + 170, y + 28, Heading, pal::Text, int(w - 170), 3, 1.2f);
+            g.paragraph(L("Scan with your phone or type it on a computer.",
+                          "Escaneie com o celular ou digite no computador."),
+                        x + 170, y + 100, Small, pal::Muted, int(w - 170), 3);
+            break;
+        }
+        case Screen::Install: {
+            if (found.empty()) {
+                findVpks();
+            }
+            g.text(std::to_string(found.size()), x, y - 6, Huge, pal::Text);
+            g.text(found.size() == 1 ? L("VPK found", "VPK encontrado")
+                                     : L("VPKs found", "VPKs encontrados"),
+                   x + g.textWidth(std::to_string(found.size()), Huge) + 12, y + 16, Body,
+                   pal::Muted);
+            float vy = y + 70;
+            for (size_t i = 0; i < found.size() && i < 4; ++i) {
+                g.icon("package", x, vy + 1, 18, pal::Muted);
+                g.text(baseName(found[i].path), x + 28, vy, Small, pal::Text, Align::Left,
+                       int(w - 28));
+                vy += 28;
+            }
+            break;
+        }
+        case Screen::Organize: {
+            if (!organized) {
+                g.icon("sparkles", x, y, 40, pal::Accent);
+                g.paragraph(L("Not analyzed yet. Open it to check the memory card.",
+                              "Ainda não analisado. Abra para verificar o cartão."),
+                            x, y + 56, Body, pal::Muted, int(w), 3);
+                break;
+            }
+            const struct {
+                organize::Kind kind;
+                const char *en, *pt;
+                Color color;
+            } rows[] = {
+                {organize::Kind::LooseFile, "Loose files", "Arquivos soltos", pal::Accent},
+                {organize::Kind::EmptyFolder, "Empty folders", "Pastas vazias", pal::Accent},
+                {organize::Kind::MissingData, "Ports missing data", "Ports sem dados", pal::Warn},
+                {organize::Kind::EmptyData, "Empty port data", "Dados de port vazios", pal::Warn},
+            };
+            float ry = y;
+            for (const auto &row : rows) {
+                const size_t n = report.count(row.kind);
+                g.text(std::to_string(n), x, ry, Heading, n ? row.color : pal::Faint);
+                g.text(L(row.en, row.pt), x + 48, ry + 3, Body, pal::Muted);
+                ry += 44;
+            }
+            break;
+        }
+        case Screen::Settings: {
+            const std::string lang = settings.language == "auto" ? L("Automatic", "Automático")
+                                     : settings.language == "pt" ? "Português"
+                                                                 : "English";
+            const std::pair<std::string, std::string> rows[] = {
+                {L("Language", "Idioma"), lang},
+                {L("Hidden files", "Arquivos ocultos"),
+                 settings.showHidden ? L("Shown", "Visíveis") : L("Hidden", "Escondidos")},
+                {L("Install warning", "Aviso de instalação"),
+                 settings.warnInstall ? L("On", "Ligado") : L("Off", "Desligado")},
+            };
+            float ry = y;
+            for (const auto &row : rows) {
+                g.text(row.first, x, ry, Body, pal::Muted);
+                g.text(row.second, x + w, ry, BodyStrong, pal::Text, Align::Right);
+                ry += 44;
+            }
+            break;
+        }
+        case Screen::About: {
+            const SDL_Point size = g.imageSize("brand/logo-full.png");
+            if (size.x > 0) {
+                const float scale = std::min(w / size.x, h / size.y);
+                const float iw = size.x * scale, ih = size.y * scale;
+                g.image("brand/logo-full.png", x + (w - iw) / 2, y + (h - ih) / 2, iw, ih);
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
+    std::string address() const
+    {
+        if (ip.empty() || service.port() == 0) {
+            return "";
+        }
+        std::string url = "http://" + ip;
+        if (service.port() != 80) {
+            url += ":" + std::to_string(service.port());
+        }
+        return url;
+    }
+
+    // ------------------------------------------------------------ files screen
+
+    void filesInput()
+    {
+        const int count = fileCount();
+        if (repeated(Button::Up) && fileFocus > 0) --fileFocus;
+        if (repeated(Button::Down) && fileFocus < count - 1) ++fileFocus;
+        if (repeated(Button::L)) fileFocus = std::max(0, fileFocus - 8);
+        if (repeated(Button::R)) fileFocus = std::min(count - 1, fileFocus + 8);
+        if (pressed(confirmButton())) openFocused();
+        if (pressed(backButton())) up();
+        if (pressed(Button::Triangle)) fileOptions();
+        if (pressed(Button::Square) && !cwd.empty() && count > 0) {
+            const std::string path = pathAt(fileFocus);
+            if (!marks.erase(path)) {
+                marks.insert(path);
+            }
+            if (fileFocus < count - 1) ++fileFocus;
+        }
+        inspectLater(pathAt(fileFocus));
+        inspectIfDue();
+    }
+
+    void drawFiles()
+    {
+        drawTopBar(L("Files", "Arquivos"));
+        // Where we are.
+        g.icon(cwd.empty() ? "layers" : "hard-drive", 30, 66, 20, pal::Accent);
+        g.text(prettyPath(cwd), 58, 66, SmallStrong, pal::Text, Align::Left, 520);
+        if (!cwd.empty()) {
+            const std::string count = std::to_string(entries.size()) + L(" items", " itens");
+            g.text(count, 596, 67, Small, pal::Faint, Align::Right);
+        }
+
+        const float lx = 28, lw = 568;
+        const int count = fileCount();
+        if (count == 0) {
+            g.text(L("This folder is empty.", "Esta pasta está vazia."), lx + 14, ListTop + 14,
+                   Body, pal::Muted);
+        }
+        drawList(count, fileFocus, fileScroll, lx, ListTop, lw, ListBottom - ListTop,
+                 [this](int i, float x, float y, float w, bool focused) {
+                     if (cwd.empty()) {
+                         const platform::Partition &part = parts[i];
+                         g.icon("hard-drive", x + 14, y + 11, 24,
+                                focused ? pal::Text : pal::Muted);
+                         g.text(part.name, x + 50, y + 12, BodyStrong, pal::Text);
+                         g.text(part.label, x + 50 + g.textWidth(part.name, BodyStrong) + 10,
+                                y + 14, Small, pal::Muted);
+                         if (part.totalBytes > 0) {
+                             g.text(sizeText(part.freeBytes) + L(" free", " livres"), x + w - 14,
+                                    y + 14, Small, pal::Muted, Align::Right);
+                         }
+                         return;
+                     }
+                     const fs::Entry &e = entries[i];
+                     const bool marked = marks.count(join(cwd, e.name)) != 0;
+                     g.icon(marked ? "square-check" : iconFor(e), x + 14, y + 11, 24,
+                            marked ? pal::Accent : (focused ? pal::Text : pal::Muted));
+                     const std::string right =
+                         e.folder ? "" : (e.size >= 0 ? sizeText(static_cast<uint64_t>(e.size)) : "");
+                     const int rw = right.empty() ? 0 : g.textWidth(right, Small) + 24;
+                     g.text(e.name, x + 50, y + 12, focused ? BodyStrong : Body, pal::Text,
+                            Align::Left, int(w - 64 - rw));
+                     if (!right.empty()) {
+                         g.text(right, x + w - 14, y + 14, Small, pal::Muted, Align::Right);
+                     }
+                 });
+
+        drawFileDetails(620, ListTop, 312, ListBottom - ListTop);
+
+        std::vector<Hint> hints = {{confirmButton(), L("Open", "Abrir")},
+                                   {backButton(), L("Back", "Voltar")},
+                                   {Button::Triangle, L("Options", "Opções")}};
+        if (!cwd.empty()) {
+            hints.push_back({Button::Square, L("Mark", "Marcar")});
+        }
+        drawHints(hints);
+    }
+
+    void drawFileDetails(float x, float y, float w, float h)
+    {
+        card(x, y, w, h);
+        const float px = x + 22, pw = w - 44;
+        float py = y + 22;
+        if (fileCount() == 0) {
+            return;
+        }
+        if (cwd.empty()) {
+            const platform::Partition &part = parts[fileFocus];
+            g.icon("hard-drive", px, py, 56, pal::Accent);
+            py += 76;
+            drawPartitionUsage(part, px, py, pw);
+            if (readOnlyPath(part.name)) {
+                g.paragraph(L("System partition: shown, never changed.",
+                              "Partição do sistema: só leitura."),
+                            px, py + 80, Small, pal::Warn, int(pw), 3);
+            }
+            return;
+        }
+        const fs::Entry &e = entries[fileFocus];
+        const std::string path = join(cwd, e.name);
+        g.icon(iconFor(e), px, py, 56, pal::Accent);
+        py += 74;
+        py += g.paragraph(e.name, px, py, Heading, pal::Text, int(pw), 3, 1.2f) + 8;
+        const auto fact = [&](const std::string &label, const std::string &value) {
+            if (value.empty()) {
+                return;
+            }
+            g.text(label, px, py, Small, pal::Faint);
+            g.text(value, px + pw, py, Small, pal::Text, Align::Right, int(pw - 90));
+            py += 26;
+        };
+        if (e.folder) {
+            fact(L("Type", "Tipo"), L("Folder", "Pasta"));
+        } else {
+            fact(L("Size", "Tamanho"), e.size >= 0 ? sizeText(static_cast<uint64_t>(e.size)) : "");
+            const std::string ext = extOf(e.name);
+            fact(L("Type", "Tipo"), isVpk(e.name)       ? L("Vita app (VPK)", "App de Vita (VPK)")
+                                    : isArchive(e.name) ? L("Archive", "Arquivo compactado")
+                                                        : (ext.empty() ? "" : upper(ext)));
+        }
+        fact(L("Modified", "Modificado"), dateText(e.modified));
+        if (!e.folder && isVpk(e.name)) {
+            const auto info = vpkInfo.find(path);
+            if (info != vpkInfo.end()) {
+                py += 6;
+                fact(L("App", "App"), info->second.title);
+                fact(L("Title ID", "Title ID"), info->second.titleId);
+                fact(L("Version", "Versão"), info->second.version);
+                if (info->second.extendedPermissions) {
+                    g.icon("triangle-exclamation-point", px, py + 2, 18, pal::Warn);
+                    g.paragraph(L("Asks for extended access.", "Pede acesso estendido."),
+                                px + 26, py, Small, pal::Warn, int(pw - 26), 2);
+                    py += 26;
+                }
+            } else if (vpkError.count(path)) {
+                g.paragraph(vpkError[path], px, py + 6, Small, pal::Bad, int(pw), 3);
+            }
+        }
+        // What is waiting to be pasted, or marked.
+        float by = y + h - 22;
+        if (!clipboard.empty()) {
+            by -= 24;
+            g.icon("clipboard-paste", px, by + 1, 18, pal::Accent);
+            g.text(std::to_string(clipboard.size()) +
+                       (clipboardCut ? L(" to move", " para mover") : L(" to copy", " para copiar")),
+                   px + 26, by, Small, pal::Accent);
+        }
+        if (!marks.empty()) {
+            by -= 24;
+            g.icon("square-check", px, by + 1, 18, pal::Accent);
+            g.text(std::to_string(marks.size()) + L(" marked", " marcado(s)"), px + 26, by, Small,
+                   pal::Accent);
+        }
+    }
+
+    // ------------------------------------------------------------ downloads
+
+    void downloadsInput()
+    {
+        if (pressed(Button::L) || pressed(Button::R) || pressed(Button::Left) ||
+            pressed(Button::Right)) {
+            downloadTab = 1 - downloadTab;
+            downloadFocus = 0;
+        }
+        const auto history = service.history();
+        const auto queue = service.queuedLinks();
+        app::Activity active;
+        const bool busy = service.current(active);
+        const int count = downloadTab == 0 ? static_cast<int>(queue.size()) + (busy ? 1 : 0)
+                                           : static_cast<int>(history.size());
+        if (repeated(Button::Up) && downloadFocus > 0) --downloadFocus;
+        if (repeated(Button::Down) && downloadFocus < count - 1) ++downloadFocus;
+        downloadFocus = std::max(0, std::min(downloadFocus, count - 1));
+        if (pressed(backButton())) screen = Screen::Home;
+        if (pressed(Button::Square)) addUrl();
+        if (downloadTab == 0 && busy && downloadFocus == 0 &&
+            (pressed(confirmButton()) || pressed(Button::Triangle))) {
+            openMenu(L("Download", "Download"),
+                     {{L("Stop this download", "Parar este download"), "x", true,
+                       [this] { service.cancelCurrent(); }},
+                      {L("Add a link", "Adicionar link"), "link", true, [this] { addUrl(); }}});
+        }
+        if (downloadTab == 1 && count > 0 &&
+            (pressed(confirmButton()) || pressed(Button::Triangle))) {
+            historyOptions(history[downloadFocus], downloadFocus, pressed(confirmButton()));
+        }
+    }
+
+    void addUrl()
+    {
+        type(L("Link to download", "Link para baixar"), "https://", platform::Keyboard::Url,
+             [this](const std::string &link) {
+                 std::string url = text::trim(link);
+                 if (url.empty() || url == "https://" || url == "http://") {
+                     return;
+                 }
+                 if (url.find("://") == std::string::npos) {
+                     url = "https://" + url;
+                 }
+                 service.enqueue(url);
+                 downloadTab = 0;
+                 say(L("Added to the queue.", "Adicionado à fila."));
+             });
+    }
+
+    void historyOptions(const app::HistoryEntry &entry, int index, bool quick)
+    {
+        const bool there = entry.ok && fileops::exists(entry.path);
+        if (quick && there && isVpk(entry.path)) {
+            installVpk(entry.path);
+            return;
+        }
+        std::vector<MenuItem> items;
+        if (there && isVpk(entry.path)) {
+            items.push_back({L("Install", "Instalar"), "package", true,
+                             [this, entry] { installVpk(entry.path); }});
+        }
+        if (there) {
+            items.push_back({L("Show in Files", "Mostrar em Arquivos"), "folder-open", true,
+                             [this, entry] {
+                                 screen = Screen::Files;
+                                 parts = platform::partitions();
+                                 cwd = parentOf(entry.path);
+                                 reload(baseName(entry.path));
+                                 fileScroll = fileFocus * RowHeight;
+                             }});
+        }
+        items.push_back({L("Download again", "Baixar de novo"), "refresh-cw", true,
+                         [this, entry] {
+                             service.enqueue(entry.url);
+                             downloadTab = 0;
+                             say(L("Added to the queue.", "Adicionado à fila."));
+                         }});
+        items.push_back({L("Remove from history", "Remover do histórico"), "x", true,
+                         [this, index] { service.removeHistory(static_cast<size_t>(index)); }});
+        items.push_back({L("Clear history", "Limpar histórico"), "trash", true, [this] {
+                             ask(L("Clear history?", "Limpar o histórico?"),
+                                 L("The downloaded files stay where they are.",
+                                   "Os arquivos baixados continuam onde estão."),
+                                 {L("Clear", "Limpar"), L("Cancel", "Cancelar")},
+                                 [this](int c) {
+                                     if (c == 0) service.clearHistory();
+                                 });
+                         }});
+        openMenu(entry.name, items);
+    }
+
+    void drawTabs(const std::vector<std::string> &tabs, int active, float x, float y)
+    {
+        for (size_t i = 0; i < tabs.size(); ++i) {
+            const float w = g.textWidth(tabs[i], BodyStrong) + 36;
+            if (static_cast<int>(i) == active) {
+                g.round(x, y, w, 36, 18, rgb(255, 255, 255));
+                g.text(tabs[i], x + w / 2, y + 8, BodyStrong, rgb(10, 20, 40), Align::Center);
+            } else {
+                g.round(x, y, w, 36, 18, pal::Card);
+                g.text(tabs[i], x + w / 2, y + 8, Body, pal::Muted, Align::Center);
+            }
+            x += w + 10;
+        }
+    }
+
+    void drawDownloads()
+    {
+        drawTopBar(L("Downloads", "Downloads"));
+        drawTabs({L("Queue", "Fila"), L("History", "Histórico")}, downloadTab, 28, 60);
+        const auto history = service.history();
+        const auto queue = service.queuedLinks();
+        app::Activity active;
+        const bool busy = service.current(active);
+        const float lx = 28, lw = 600, top = ListTop + 6;
+        if (downloadTab == 0) {
+            const int count = static_cast<int>(queue.size()) + (busy ? 1 : 0);
+            if (count == 0) {
+                g.icon("download", lx + 14, top + 20, 40, pal::Faint);
+                g.paragraph(L("Nothing in the queue. Press □ to type a link, or send links "
+                              "from the web page.",
+                              "Nada na fila. Aperte □ para digitar um link, ou envie links "
+                              "pela página web."),
+                            lx + 70, top + 22, Body, pal::Muted, 520, 3);
+            }
+            drawList(count, downloadFocus, downloadScroll, lx, top, lw, ListBottom - top,
+                     [&](int i, float x, float y, float w, bool focused) {
+                         if (busy && i == 0) {
+                             g.icon("download", x + 14, y + 11, 24, pal::Accent);
+                             g.text(active.name, x + 50, y + 6, focused ? BodyStrong : Body,
+                                    pal::Text, Align::Left, int(w - 200));
+                             const float part = active.total > 0 ? float(active.done) / active.total : 0;
+                             g.bar(x + 50, y + 32, w - 210, 5, part, rgb(255, 255, 255, 30),
+                                   pal::Accent);
+                             g.text(sizeText(active.done) +
+                                        (active.total ? " / " + sizeText(active.total) : ""),
+                                    x + w - 14, y + 14, Small, pal::Muted, Align::Right);
+                             return;
+                         }
+                         const std::string &link = queue[i - (busy ? 1 : 0)];
+                         g.icon("link", x + 14, y + 11, 24, pal::Muted);
+                         g.text(link, x + 50, y + 12, Body, pal::Text, Align::Left, int(w - 160));
+                         g.text(L("Waiting", "Na fila"), x + w - 14, y + 14, Small, pal::Faint,
+                                Align::Right);
+                     });
+        } else {
+            const int count = static_cast<int>(history.size());
+            if (count == 0) {
+                g.text(L("No downloads yet.", "Nenhum download ainda."), lx + 14, top + 14, Body,
+                       pal::Muted);
+            }
+            drawList(count, downloadFocus, downloadScroll, lx, top, lw, ListBottom - top,
+                     [&](int i, float x, float y, float w, bool focused) {
+                         const app::HistoryEntry &e = history[i];
+                         g.icon(e.ok ? (isVpk(e.name) ? "package" : "circle-check") : "circle-x",
+                                x + 14, y + 11, 24, e.ok ? pal::Good : pal::Bad);
+                         g.text(e.name.empty() ? e.url : e.name, x + 50, y + 12,
+                                focused ? BodyStrong : Body, pal::Text, Align::Left, int(w - 210));
+                         g.text(dateText(e.time, true), x + w - 14, y + 14, Small, pal::Faint,
+                                Align::Right);
+                     });
+        }
+        // The side card: about the row with the focus.
+        const float cx = 652, cw = 280;
+        card(cx, ListTop + 6, cw, ListBottom - ListTop - 6);
+        float py = ListTop + 28;
+        const float px = cx + 22, pw = cw - 44;
+        if (downloadTab == 1 && !history.empty()) {
+            const app::HistoryEntry &e = history[std::min<size_t>(downloadFocus, history.size() - 1)];
+            g.text(e.ok ? L("Saved", "Salvo") : L("Failed", "Falhou"), px, py, SmallStrong,
+                   e.ok ? pal::Good : pal::Bad);
+            py += 28;
+            py += g.paragraph(e.name.empty() ? e.url : e.name, px, py, BodyStrong, pal::Text,
+                              int(pw), 3, 1.2f) + 10;
+            py += g.paragraph(e.ok ? prettyPath(e.path) : translated(e.error), px, py, Small,
+                              e.ok ? pal::Muted : pal::Bad, int(pw), 4) + 10;
+            g.paragraph(e.url, px, py, Tiny, pal::Faint, int(pw), 5);
+        } else {
+            g.icon("link", px, py, 30, pal::Accent);
+            g.paragraph(L("Links sent from the web page also land here, and the files go to "
+                          "ux0:/download.",
+                          "Links enviados pela página web também caem aqui, e os arquivos vão "
+                          "para ux0:/download."),
+                        px, py + 46, Small, pal::Muted, int(pw), 7);
+        }
+        drawHints({{confirmButton(), downloadTab == 1 ? L("Open", "Abrir") : L("Options", "Opções")},
+                   {Button::Square, L("Add link", "Adicionar link")},
+                   {Button::L, L("Tab", "Aba")},
+                   {backButton(), L("Back", "Voltar")}});
+    }
+
+    // ------------------------------------------------------------ receive
+
+    void drawReceive()
+    {
+        drawTopBar(L("Receive", "Receber"));
+        const std::string url = address();
+        card(28, 66, 904, 214);
+        if (url.empty()) {
+            g.icon("wifi", 60, 110, 60, pal::Bad);
+            g.text(L("No Wi-Fi", "Sem Wi-Fi"), 150, 108, Title, pal::Text);
+            g.paragraph(L("Connect the Vita to Wi-Fi in Settings > Network. The address "
+                          "appears here by itself.",
+                          "Conecte o Vita ao Wi-Fi em Configurações > Rede. O endereço "
+                          "aparece aqui sozinho."),
+                        150, 154, Body, pal::Muted, 700, 3);
+        } else {
+            g.qr(url, 52, 84, 178);
+            g.text(L("Open on a computer or phone on the same Wi-Fi",
+                     "Abra no computador ou celular no mesmo Wi-Fi"),
+                   258, 96, Body, pal::Muted);
+            g.text(url, 258, 128, Huge, pal::Text);
+            g.paragraph(L("Drag files onto the page to copy them to the memory card, or paste "
+                          "links for the Vita to download.",
+                          "Arraste arquivos para a página para copiar ao cartão, ou cole "
+                          "links para o Vita baixar."),
+                        258, 196, Body, pal::Muted, 640, 2);
+            const std::string note = service.portNote();
+            if (!note.empty()) {
+                g.text(note, 258, 252, Tiny, pal::Warn, Align::Left, 650);
+            }
+        }
+        g.text(L("ACTIVITY", "ATIVIDADE"), 30, 296, SmallStrong, pal::Faint);
+        const auto list = service.activities();
+        if (list.empty()) {
+            g.text(L("Nothing yet.", "Nada ainda."), 30, 326, Body, pal::Muted);
+        }
+        float y = 322;
+        for (size_t i = 0; i < list.size() && i < 4; ++i) {
+            const app::Activity &a = list[i];
+            g.round(28, y, 904, 40, 12, pal::Card);
+            const Color color = a.state == app::Activity::State::Failed ? pal::Bad
+                                : a.state == app::Activity::State::Done  ? pal::Good
+                                                                         : pal::Accent;
+            const char *icon = a.kind == app::Activity::Kind::Download ? "download"
+                               : a.kind == app::Activity::Kind::Sent   ? "arrow-down-to-line"
+                                                                       : "hard-drive-download";
+            g.icon(icon, 44, y + 10, 20, color);
+            g.text(a.name, 76, y + 10, Body, pal::Text, Align::Left, 560);
+            std::string right = a.state == app::Activity::State::Failed
+                                    ? L("Failed", "Falhou")
+                                    : sizeText(a.done) + (a.total && a.state == app::Activity::State::Running
+                                                              ? " / " + sizeText(a.total)
+                                                              : "");
+            g.text(right, 916, y + 11, Small, a.state == app::Activity::State::Failed ? pal::Bad : pal::Muted,
+                   Align::Right);
+            if (a.state == app::Activity::State::Running && a.total > 0) {
+                g.bar(76, y + 34, 820, 3, float(a.done) / a.total, rgb(255, 255, 255, 20), pal::Accent);
+            }
+            y += 46;
+        }
+        drawHints({{backButton(), L("Back", "Voltar")}});
+    }
+
+    // ------------------------------------------------------------ install screen
+
+    void installInput()
+    {
+        const int count = static_cast<int>(found.size());
+        if (repeated(Button::Up) && installFocus > 0) --installFocus;
+        if (repeated(Button::Down) && installFocus < count - 1) ++installFocus;
+        if (pressed(backButton())) screen = Screen::Home;
+        if (count == 0) {
+            if (pressed(Button::Triangle)) findVpks();
+            return;
+        }
+        const std::string path = found[installFocus].path;
+        inspectLater(path);
+        inspectIfDue();
+        if (pressed(confirmButton())) installVpk(path);
+        if (pressed(Button::Triangle)) {
+            openMenu(baseName(path),
+                     {{L("Install", "Instalar"), "package", true, [this, path] { installVpk(path); }},
+                      {L("Show in Files", "Mostrar em Arquivos"), "folder-open", true,
+                       [this, path] {
+                           screen = Screen::Files;
+                           parts = platform::partitions();
+                           cwd = parentOf(path);
+                           reload(baseName(path));
+                           fileScroll = fileFocus * RowHeight;
+                       }},
+                      {L("Delete VPK", "Apagar VPK"), "trash", true,
+                       [this, path] {
+                           remove({path});
+                       }},
+                      {L("Search again", "Procurar de novo"), "refresh-cw", true,
+                       [this] { findVpks(); }}});
+        }
+    }
+
+    void drawInstall()
+    {
+        drawTopBar(L("Install VPK", "Instalar VPK"));
+        g.text(L("From ux0:, ux0:/vpk and ux0:/download (and the same folders on other "
+                 "partitions)",
+                 "De ux0:, ux0:/vpk e ux0:/download (e as mesmas pastas nas outras "
+                 "partições)"),
+               30, 66, Small, pal::Muted);
+        const int count = static_cast<int>(found.size());
+        if (count == 0) {
+            g.icon("package", 44, ListTop + 20, 40, pal::Faint);
+            g.paragraph(L("No VPK found. Send one from the web page or download a link.",
+                          "Nenhum VPK encontrado. Envie um pela página web ou baixe um link."),
+                        100, ListTop + 24, Body, pal::Muted, 480, 3);
+        }
+        drawList(count, installFocus, installScroll, 28, ListTop, 568, ListBottom - ListTop,
+                 [this](int i, float x, float y, float w, bool focused) {
+                     const FoundVpk &v = found[i];
+                     const auto info = vpkInfo.find(v.path);
+                     g.icon("package", x + 14, y + 11, 24, focused ? pal::Text : pal::Muted);
+                     const std::string name = info != vpkInfo.end() && !info->second.title.empty()
+                                                  ? info->second.title
+                                                  : baseName(v.path);
+                     g.text(name, x + 50, y + 12, focused ? BodyStrong : Body, pal::Text,
+                            Align::Left, int(w - 170));
+                     g.text(sizeText(v.size), x + w - 14, y + 14, Small, pal::Muted, Align::Right);
+                 });
+        // Details.
+        const float cx = 620, cw = 312;
+        card(cx, ListTop, cw, ListBottom - ListTop);
+        if (count > 0) {
+            const FoundVpk &v = found[installFocus];
+            const float px = cx + 22, pw = cw - 44;
+            float py = ListTop + 22;
+            g.icon("package", px, py, 56, pal::Accent);
+            py += 74;
+            const auto info = vpkInfo.find(v.path);
+            if (info != vpkInfo.end()) {
+                py += g.paragraph(info->second.title, px, py, Heading, pal::Text, int(pw), 3, 1.2f) + 8;
+                const std::pair<std::string, std::string> facts[] = {
+                    {L("Title ID", "Title ID"), info->second.titleId},
+                    {L("Version", "Versão"), info->second.version},
+                    {L("Unpacked", "Descompactado"), sizeText(info->second.unpackedSize)},
+                    {L("Installed", "Instalado"), platform::appInstalled(info->second.titleId)
+                                                      ? L("Yes (update)", "Sim (atualiza)")
+                                                      : L("No", "Não")},
+                };
+                for (const auto &f : facts) {
+                    g.text(f.first, px, py, Small, pal::Faint);
+                    g.text(f.second, px + pw, py, Small, pal::Text, Align::Right);
+                    py += 26;
+                }
+                if (info->second.extendedPermissions) {
+                    py += 6;
+                    g.icon("triangle-exclamation-point", px, py + 2, 18, pal::Warn);
+                    g.paragraph(L("Asks for extended system access.", "Pede acesso estendido ao sistema."),
+                                px + 26, py, Small, pal::Warn, int(pw - 26), 2);
+                }
+            } else if (vpkError.count(v.path)) {
+                g.paragraph(vpkError[v.path], px, py, Small, pal::Bad, int(pw), 4);
+            } else {
+                g.text(L("Reading…", "Lendo…"), px, py, Small, pal::Muted);
+            }
+            g.text(prettyPath(v.path), px, ListBottom - 40, Tiny, pal::Faint, Align::Left, int(pw));
+        }
+        drawHints({{confirmButton(), L("Install", "Instalar")},
+                   {Button::Triangle, L("Options", "Opções")},
+                   {backButton(), L("Back", "Voltar")}});
+    }
+
+    // ------------------------------------------------------------ organize screen
+
+    void organizeInput()
+    {
+        if (pressed(backButton())) screen = Screen::Home;
+        if (!organized) {
+            if (pressed(confirmButton())) scanOrganize();
+            return;
+        }
+        const int count = static_cast<int>(orgRows.size());
+        const auto move = [&](int step) {
+            int next = orgFocus + step;
+            while (next >= 0 && next < count && orgRows[next].finding < 0) {
+                next += step;
+            }
+            if (next >= 0 && next < count) {
+                orgFocus = next;
+            }
+        };
+        if (repeated(Button::Up)) move(-1);
+        if (repeated(Button::Down)) move(1);
+        if (pressed(confirmButton()) && orgFocus < count && orgRows[orgFocus].finding >= 0) {
+            organize::Finding &f = report.findings[orgRows[orgFocus].finding];
+            if (f.kind == organize::Kind::LooseFile || f.kind == organize::Kind::EmptyFolder) {
+                f.selected = !f.selected;
+            } else {
+                say(L("Copy the game's files into this folder: EXP VITA cannot make them.",
+                      "Copie os arquivos do jogo para esta pasta: o EXP VITA não consegue criá-los."));
+            }
+        }
+        if (pressed(Button::Triangle)) {
+            openMenu(L("Auto Organize", "Auto Organizar"),
+                     {{L("Apply selected", "Aplicar selecionados"), "wand-sparkles", true,
+                       [this] { applyOrganize(); }},
+                      {L("Analyze again", "Analisar de novo"), "refresh-cw", true,
+                       [this] { scanOrganize(); }}});
+        }
+    }
+
+    void drawOrganize()
+    {
+        drawTopBar(L("Auto Organize", "Auto Organizar"));
+        if (!organized) {
+            card(28, 70, 904, 410);
+            g.icon("wand-sparkles", 60, 104, 56, pal::Accent);
+            g.text(L("Tidy up the memory card", "Arrume o cartão de memória"), 136, 108, Title,
+                   pal::Text);
+            const char *points[][2] = {
+                {"Loose files at the top of ux0: go to their folder (VPKs to ux0:/vpk, the "
+                 "rest to ux0:/download).",
+                 "Arquivos soltos na raiz do ux0: vão para a pasta certa (VPKs para ux0:/vpk, "
+                 "o resto para ux0:/download)."},
+                {"Empty folders outside the system's own folders are deleted.",
+                 "Pastas vazias fora das pastas do sistema são apagadas."},
+                {"Every installed app is checked for the data folder it needs, so a port "
+                 "missing its game files is shown.",
+                 "Cada app instalado é conferido pela pasta de dados que ele precisa, então "
+                 "um port sem os arquivos do jogo aparece aqui."},
+                {"Nothing changes until you look at the list and confirm.",
+                 "Nada muda até você conferir a lista e confirmar."},
+            };
+            float y = 176;
+            for (const auto &point : points) {
+                g.icon("check", 64, y + 2, 20, pal::Accent);
+                y += g.paragraph(L(point[0], point[1]), 100, y, Body, pal::Muted, 790, 3) + 12;
+            }
+            drawHints({{confirmButton(), L("Analyze", "Analisar")}, {backButton(), L("Back", "Voltar")}});
+            return;
+        }
+        g.text(std::to_string(report.findings.size()) + L(" found · ", " encontrado(s) · ") +
+                   std::to_string(report.appsChecked) + L(" apps checked", " apps verificados"),
+               30, 66, Small, pal::Muted);
+        const int count = static_cast<int>(orgRows.size());
+        if (count == 0) {
+            g.icon("circle-check", 44, ListTop + 18, 40, pal::Good);
+            g.text(L("All tidy: nothing to change.", "Tudo arrumado: nada a mudar."), 100,
+                   ListTop + 26, Heading, pal::Text);
+        }
+        drawList(count, orgFocus, orgScroll, 28, ListTop, 904, ListBottom - ListTop,
+                 [this](int i, float x, float y, float w, bool focused) {
+                     const OrgRow &row = orgRows[i];
+                     if (row.finding < 0) {
+                         g.text(row.header, x + 4, y + 18, SmallStrong, pal::Faint);
+                         return;
+                     }
+                     const organize::Finding &f = report.findings[row.finding];
+                     const bool fixable = f.kind == organize::Kind::LooseFile ||
+                                          f.kind == organize::Kind::EmptyFolder;
+                     if (fixable) {
+                         g.icon(f.selected ? "square-check" : "square", x + 14, y + 12, 22,
+                                f.selected ? pal::Accent : pal::Muted);
+                     } else {
+                         g.icon("triangle-exclamation-point", x + 14, y + 12, 22, pal::Warn);
+                     }
+                     std::string left, right;
+                     if (f.kind == organize::Kind::LooseFile) {
+                         left = baseName(f.path);
+                         right = "→ " + prettyPath(f.destination);
+                     } else if (f.kind == organize::Kind::EmptyFolder) {
+                         left = prettyPath(f.path);
+                         right = L("delete", "apagar");
+                     } else {
+                         left = f.appTitle + "  (" + f.titleId + ")";
+                         right = (f.kind == organize::Kind::MissingData
+                                      ? L("missing ", "falta ")
+                                      : L("empty ", "vazia ")) +
+                                 prettyPath(f.path);
+                     }
+                     const int rw = std::min(380, g.textWidth(right, Small));
+                     g.text(left, x + 50, y + 12, focused ? BodyStrong : Body, pal::Text,
+                            Align::Left, int(w - 90 - rw));
+                     g.text(right, x + w - 14, y + 14, Small,
+                            fixable ? pal::Muted : pal::Warn, Align::Right, 380);
+                 });
+        drawHints({{confirmButton(), L("Select", "Selecionar")},
+                   {Button::Triangle, L("Apply", "Aplicar")},
+                   {backButton(), L("Back", "Voltar")}});
+    }
+
+    // ------------------------------------------------------------ settings & about
+
+    void settingsInput()
+    {
+        const int count = 4;
+        if (repeated(Button::Up) && settingsFocus > 0) --settingsFocus;
+        if (repeated(Button::Down) && settingsFocus < count - 1) ++settingsFocus;
+        if (pressed(backButton())) screen = Screen::Home;
+        const bool change = pressed(confirmButton()) || pressed(Button::Left) || pressed(Button::Right);
+        if (!change) {
+            return;
+        }
+        const int step = pressed(Button::Left) ? -1 : 1;
+        if (settingsFocus == 0) {
+            static const char *const langs[] = {"auto", "pt", "en"};
+            int at = 0;
+            for (int i = 0; i < 3; ++i) {
+                if (settings.language == langs[i]) at = i;
+            }
+            settings.language = langs[(at + step + 3) % 3];
+            settings.applyLanguage();
+        } else if (settingsFocus == 1) {
+            settings.showHidden = !settings.showHidden;
+        } else if (settingsFocus == 2) {
+            settings.sort = (settings.sort + step + 4) % 4;
+        } else if (settingsFocus == 3) {
+            settings.warnInstall = !settings.warnInstall;
+        }
+        settings.save();
+    }
+
+    void drawSettings()
+    {
+        drawTopBar(L("Settings", "Ajustes"));
+        static const char *const sortEn[] = {"Name", "Size", "Date", "Type"};
+        static const char *const sortPt[] = {"Nome", "Tamanho", "Data", "Tipo"};
+        const struct {
+            std::string label, value, about;
+        } rows[] = {
+            {L("Language", "Idioma"),
+             settings.language == "auto" ? L("Automatic (system)", "Automático (sistema)")
+             : settings.language == "pt" ? "Português (Brasil)"
+                                         : "English",
+             L("Automatic follows the Vita's own language.",
+               "Automático segue o idioma do próprio Vita.")},
+            {L("Hidden files", "Arquivos ocultos"),
+             settings.showHidden ? L("Shown", "Visíveis") : L("Hidden", "Escondidos"),
+             L("Files and folders whose names start with a dot.",
+               "Arquivos e pastas cujo nome começa com ponto.")},
+            {L("Sort files by", "Ordenar arquivos por"), L(sortEn[settings.sort], sortPt[settings.sort]),
+             L("Folders always come first.", "Pastas sempre vêm primeiro.")},
+            {L("Warn before installing apps with extended access",
+               "Avisar antes de instalar apps com acesso estendido"),
+             settings.warnInstall ? L("On", "Ligado") : L("Off", "Desligado"),
+             L("The same warning VitaShell shows.", "O mesmo aviso que o VitaShell mostra.")},
+        };
+        float y = 80;
+        for (int i = 0; i < 4; ++i) {
+            const float h = 74;
+            if (i == settingsFocus) {
+                focusBox(28, y, 904, h, 16);
+            } else {
+                g.round(28, y, 904, h, 16, pal::Card);
+            }
+            g.text(rows[i].label, 52, y + 14, BodyStrong, pal::Text, Align::Left, 560);
+            g.text(rows[i].about, 52, y + 42, Small, pal::Muted, Align::Left, 560);
+            g.text(rows[i].value, 900, y + 26, BodyStrong, i == settingsFocus ? pal::Text : pal::Accent,
+                   Align::Right);
+            y += h + 12;
+        }
+        drawHints({{confirmButton(), L("Change", "Mudar")}, {backButton(), L("Back", "Voltar")}});
+    }
+
+    void drawAbout()
+    {
+        drawTopBar(L("About", "Sobre"));
+        const SDL_Point size = g.imageSize("brand/logo-full.png");
+        if (size.x > 0) {
+            g.image("brand/logo-full.png", 40, 76, 382 * 1.0f, 262 * 1.0f);
+        }
+        float y = 80;
+        const float x = 452;
+        g.text("EXP VITA", x, y, Title, pal::Text);
+        g.text(std::string(L("Version ", "Versão ")) + EXPVITA_VERSION, x, y + 42, Body, pal::Muted);
+        y += 86;
+        const char *credits[][2] = {
+            {"Web page, server and download engine from 3dsDL by ankushKun (GPLv3).",
+             "Página web, servidor e motor de download do 3dsDL, de ankushKun (GPLv3)."},
+            {"VPK installer and head.bin from VitaShell by TheFloW (GPLv3).",
+             "Instalador de VPK e head.bin do VitaShell, de TheFloW (GPLv3)."},
+            {"VitaSDK, SDL2, libcurl, libarchive, Inter (OFL), Lucide icons (ISC), QR Code "
+             "generator (MIT).",
+             "VitaSDK, SDL2, libcurl, libarchive, Inter (OFL), ícones Lucide (ISC), QR Code "
+             "generator (MIT)."},
+            {"Free software under the GPLv3: github.com/lordMagmoon/VitaDL",
+             "Software livre sob a GPLv3: github.com/lordMagmoon/VitaDL"},
+        };
+        for (const auto &line : credits) {
+            y += g.paragraph(L(line[0], line[1]), x, y, Small, pal::Muted, 470, 4) + 12;
+        }
+        drawHints({{backButton(), L("Back", "Voltar")}});
+    }
+
+    // ------------------------------------------------------------ overlays
+
+    bool overlayInput()
+    {
+        if (typing) {
+            std::string text;
+            const int state = platform::pollTextInput(text);
+            if (state != 0) {
+                typing = false;
+                auto done = std::move(typed);
+                typed = nullptr;
+                if (state == 1 && done) {
+                    done(text);
+                }
+            }
+            return true;
+        }
+        if (job) {
+            if (job->finished) {
+                job->join();
+                std::unique_ptr<Job> finished = std::move(job);
+                if (finished->after) {
+                    finished->after(*finished);
+                }
+            } else if (job->cancellable && pressed(backButton())) {
+                job->cancel = true;
+            }
+            return true;
+        }
+        if (dialog.open) {
+            const int count = static_cast<int>(dialog.buttons.size());
+            if (repeated(Button::Left) && dialog.focus > 0) --dialog.focus;
+            if (repeated(Button::Right) && dialog.focus < count - 1) ++dialog.focus;
+            int chosen = -2;
+            if (pressed(confirmButton())) chosen = dialog.focus;
+            if (pressed(backButton())) chosen = -1;
+            if (chosen != -2) {
+                auto done = std::move(dialog.done);
+                dialog = Dialog();
+                if (done) {
+                    done(chosen);
+                }
+            }
+            return true;
+        }
+        if (menu.open) {
+            const int count = static_cast<int>(menu.items.size());
+            const auto move = [&](int step) {
+                int next = menu.focus;
+                for (int tries = 0; tries < count; ++tries) {
+                    next = (next + step + count) % count;
+                    if (menu.items[next].enabled) {
+                        menu.focus = next;
+                        return;
+                    }
+                }
+            };
+            if (repeated(Button::Up)) move(-1);
+            if (repeated(Button::Down)) move(1);
+            if (pressed(backButton()) || pressed(Button::Triangle)) {
+                menu.open = false;
+            } else if (pressed(confirmButton()) && count > 0 && menu.items[menu.focus].enabled) {
+                auto action = menu.items[menu.focus].run;
+                menu.open = false;
+                if (action) {
+                    action();
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    void drawOverlays()
+    {
+        menu.slide = approach(menu.slide, menu.open ? 1.0f : 0.0f, 1.0 / 60, 18);
+        if (menu.slide > 0.01f) {
+            g.rect(0, 0, Gfx::Width, Gfx::Height, pal::Shade.fade(menu.slide * 0.8f));
+            const float w = 340;
+            const float x = Gfx::Width - w * menu.slide;
+            g.rect(x, 0, w, Gfx::Height, pal::Panel);
+            g.rect(x, 0, 1, Gfx::Height, pal::Line);
+            g.text(menu.title, x + 26, 26, Heading, pal::Text, Align::Left, int(w - 52));
+            float y = 76;
+            for (int i = 0; i < static_cast<int>(menu.items.size()); ++i) {
+                const MenuItem &item = menu.items[i];
+                const Color color = item.enabled ? pal::Text : pal::Faint;
+                if (i == menu.focus && menu.open) {
+                    focusBox(x + 14, y, w - 28, 44, 12);
+                }
+                g.icon(item.icon, x + 30, y + 12, 20, i == menu.focus ? pal::Text : (item.enabled ? pal::Muted : pal::Faint));
+                g.text(item.label, x + 64, y + 11, i == menu.focus ? BodyStrong : Body, color,
+                       Align::Left, int(w - 90));
+                y += 48;
+            }
+        }
+
+        if (dialog.open) {
+            g.rect(0, 0, Gfx::Width, Gfx::Height, pal::Shade);
+            const float w = 600;
+            const auto lines = g.wrap(dialog.body, Body, int(w - 72));
+            const float bodyH = lines.size() * g.lineHeight(Body) * 1.35f;
+            const float h = 150 + bodyH;
+            const float x = (Gfx::Width - w) / 2, y = (Gfx::Height - h) / 2;
+            g.glow(x, y, w, h, 22, rgb(0, 0, 0), 18);
+            g.round(x, y, w, h, 22, rgb(16, 30, 58, 252));
+            g.outline(x, y, w, h, 22, 1, pal::Line);
+            float tx = x + 36;
+            if (!dialog.icon.empty()) {
+                g.icon(dialog.icon, tx, y + 28, 28, dialog.iconColor);
+                tx += 42;
+            }
+            g.text(dialog.title, tx, y + 30, Heading, pal::Text, Align::Left, int(w - 80));
+            g.paragraph(dialog.body, x + 36, y + 76, Body, pal::Muted, int(w - 72), 20);
+            float bx = x + w - 28;
+            for (int i = static_cast<int>(dialog.buttons.size()) - 1; i >= 0; --i) {
+                const std::string &label = dialog.buttons[i];
+                const float bw = std::max(120, g.textWidth(label, BodyStrong) + 44);
+                bx -= bw;
+                if (i == dialog.focus) {
+                    g.glow(bx, y + h - 66, bw, 42, 21, rgb(255, 255, 255), 6);
+                    g.round(bx, y + h - 66, bw, 42, 21, rgb(255, 255, 255));
+                    g.text(label, bx + bw / 2, y + h - 56, BodyStrong, rgb(10, 20, 40), Align::Center);
+                } else {
+                    g.round(bx, y + h - 66, bw, 42, 21, pal::CardHover);
+                    g.text(label, bx + bw / 2, y + h - 56, Body, pal::Text, Align::Center);
+                }
+                bx -= 12;
+            }
+        }
+
+        jobShown = approach(jobShown, job ? 1.0f : 0.0f, 1.0 / 60, 20);
+        if (job) {
+            g.rect(0, 0, Gfx::Width, Gfx::Height, pal::Shade.fade(jobShown));
+            const float w = 600, h = 190;
+            const float x = (Gfx::Width - w) / 2, y = (Gfx::Height - h) / 2;
+            g.round(x, y, w, h, 22, rgb(16, 30, 58, 252));
+            g.outline(x, y, w, h, 22, 1, pal::Line);
+            uint64_t done = 0, total = 0;
+            std::string label;
+            job->read(done, total, label);
+            g.text(job->title, x + 36, y + 30, Heading, pal::Text);
+            g.text(label, x + 36, y + 70, Small, pal::Muted, Align::Left, int(w - 72));
+            const float part = total > 0 ? float(done) / float(total) : 0.0f;
+            if (total > 0) {
+                g.bar(x + 36, y + 106, w - 72, 8, part, rgb(255, 255, 255, 30), pal::Accent);
+                g.text(std::to_string(static_cast<int>(part * 100)) + "%", x + 36, y + 126,
+                       SmallStrong, pal::Text);
+            } else {
+                // Indeterminate: a moving segment.
+                const float t = std::fmod(float(now) * 0.7f, 1.0f);
+                g.round(x + 36, y + 106, w - 72, 8, 4, rgb(255, 255, 255, 30));
+                g.round(x + 36 + (w - 72 - 140) * t, y + 106, 140, 8, 4, pal::Accent);
+            }
+            if (job->cancellable) {
+                drawGlyph(backButton(), x + w - 150, y + 140);
+                g.text(job->cancel ? L("Stopping…", "Parando…") : L("Cancel", "Cancelar"),
+                       x + w - 116, y + 143, Small, pal::Muted);
+            }
+        }
+
+        if (typing) {
+            g.rect(0, 0, Gfx::Width, Gfx::Height, pal::Shade);
+            g.text(L("Type on the Vita's keyboard…", "Digite no teclado do Vita…"), Gfx::Width / 2,
+                   Gfx::Height / 2 - 12, Heading, pal::Text, Align::Center);
+        }
+
+        if (now < toast.until && !toast.text.empty()) {
+            const float alpha = std::min(1.0f, float(toast.until - now) * 3);
+            const int tw = std::min(720, g.textWidth(toast.text, Body));
+            const float w = tw + 76, x = (Gfx::Width - w) / 2, y = 448;
+            g.round(x, y, w, 44, 22, rgb(20, 36, 66, static_cast<uint8_t>(245 * alpha)));
+            g.icon(toast.good ? "circle-check" : "circle-x", x + 18, y + 12, 20,
+                   (toast.good ? pal::Good : pal::Bad).fade(alpha));
+            g.text(toast.text, x + 50, y + 11, Body, pal::Text.fade(alpha), Align::Left, 720);
+        }
+    }
+
+    // ------------------------------------------------------------ frame
+
+    void frame(uint32_t buttons, double seconds)
+    {
+        now += seconds;
+        input.update(buttons, seconds);
+        if (now - lastPoll > 1.0) {
+            lastPoll = now;
+            ip = platform::ipAddress();
+            clock = platform::clockText();
+            // VPKs the web page asked to install.
+            for (const std::string &path : service.takeInstallRequests()) {
+                if (!job && !dialog.open) {
+                    installVpk(path);
+                    break;
+                }
+            }
+        }
+        platform::keepAwake();
+
+        if (!overlayInput()) {
+            switch (screen) {
+            case Screen::Home: homeInput(); break;
+            case Screen::Files: filesInput(); break;
+            case Screen::Downloads: downloadsInput(); break;
+            case Screen::Receive:
+                if (pressed(backButton())) screen = Screen::Home;
+                break;
+            case Screen::Install: installInput(); break;
+            case Screen::Organize: organizeInput(); break;
+            case Screen::Settings: settingsInput(); break;
+            case Screen::About:
+                if (pressed(backButton())) screen = Screen::Home;
+                break;
+            }
+        }
+
+        g.background();
+        switch (screen) {
+        case Screen::Home: drawHome(); break;
+        case Screen::Files: drawFiles(); break;
+        case Screen::Downloads: drawDownloads(); break;
+        case Screen::Receive: drawReceive(); break;
+        case Screen::Install: drawInstall(); break;
+        case Screen::Organize: drawOrganize(); break;
+        case Screen::Settings: drawSettings(); break;
+        case Screen::About: drawAbout(); break;
+        }
+        drawOverlays();
+        g.endFrame();
+    }
+};
+
+App::App(Gfx &gfx, app::Service &service) : state_(new State(gfx, service)) {}
+App::~App() = default;
+
+void App::frame(uint32_t buttons, double seconds) { state_->frame(buttons, seconds); }
+bool App::wantsQuit() const { return state_->quit; }
+
+void App::openScreen(const std::string &name)
+{
+    const struct {
+        const char *name;
+        Screen screen;
+    } screens[] = {{"home", Screen::Home},         {"files", Screen::Files},
+                   {"downloads", Screen::Downloads}, {"receive", Screen::Receive},
+                   {"install", Screen::Install},   {"organize", Screen::Organize},
+                   {"settings", Screen::Settings}, {"about", Screen::About}};
+    for (const auto &s : screens) {
+        if (name == s.name) {
+            state_->go(s.screen);
+        }
+    }
+}
+
+} // namespace ui

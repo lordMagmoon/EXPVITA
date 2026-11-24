@@ -107,7 +107,9 @@ bool listenOn(unsigned short port, int &socketFd, unsigned short &bound,
     if (bind(socketFd, reinterpret_cast<sockaddr *>(&address),
              sizeof(address)) != 0 ||
         listen(socketFd, 4) != 0) {
-        error = "Port " + std::to_string(port) + " is in use.";
+        const int code = errno;
+        error = "Port " + std::to_string(port) + ": " + std::strerror(code) +
+                " (errno " + std::to_string(code) + ")";
         closeSocket(socketFd);
         return false;
     }
@@ -253,7 +255,7 @@ void sendJson(int client, const std::string &json)
 
 // The code editor, which the page loads the first time a file opens. The
 // browser keeps it and asks again with its tag, so it comes over once for
-// each version of VitaDL.
+// each version of EXP VITA.
 void sendEditor(int client, const FileSharing &sharing,
                 const remote::HttpRequest &request)
 {
@@ -1442,7 +1444,7 @@ bool Receiver::serveWeb(int client, const std::string &from, Received &out)
         out.ownPage = remote::fromOwnPage(request);
         got = !out.links.empty();
         const auto marker = request.headers.find("x-requested-with");
-        if (marker != request.headers.end() && marker->second == "VitaDL") {
+        if (marker != request.headers.end() && marker->second == "EXPVITA") {
             // The page sent it itself and stays where it is.
             sendJson(client, "{\"count\":" + std::to_string(out.links.size()) + "}");
             closeClient(client);

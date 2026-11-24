@@ -73,7 +73,7 @@ std::string formValue(const std::string &form, const std::string &field);
 std::string deviceName(const std::string &userAgent);
 
 // Where an upload stands among the files the page sends in one go, from its
-// X-VitaDL-Batch header: "<batch> <position> <count> <before> <bytes>", then,
+// X-EXPVITA-Batch header: "<batch> <position> <count> <before> <bytes>", then,
 // for a file in a folder that was dropped whole, "<files> <folder>" with the
 // folder as a percent-encoded page path.
 struct UploadBatch {
@@ -109,8 +109,8 @@ std::string jsonError(int status, const std::string &message);
 // Whether a request may use the file API. Host must be an IPv4 address or a
 // .local name, so another website cannot reach the API through a DNS name
 // that points at the console. Anything that changes files must carry
-// X-Requested-With: VitaDL, which a page on another site cannot send without
-// asking first, and VitaDL never says yes. why says what was wrong.
+// X-Requested-With: EXP VITA, which a page on another site cannot send without
+// asking first, and EXP VITA never says yes. why says what was wrong.
 bool apiRequestAllowed(const HttpRequest &request, std::string &why);
 
 // Maps a path from the page ("/", "/3ds/app") onto root ("sdmc:"), giving
@@ -119,8 +119,8 @@ bool apiRequestAllowed(const HttpRequest &request, std::string &why);
 bool localPath(const std::string &root, const std::string &webPath,
                std::string &out);
 
-// Whether a request came from VitaDL's own page: made to the console's
-// address or .local name, with the X-Requested-With: VitaDL header the page
+// Whether a request came from EXP VITA's own page: made to the console's
+// address or .local name, with the X-Requested-With: EXP VITA header the page
 // adds. Another site cannot add that header without the console allowing
 // it, which it never does, so anything else may be a page that sent links
 // without the person asking.
@@ -155,13 +155,13 @@ struct SendOptions {
 bool sendOptions(const std::string &form, SendOptions &out, std::string &why);
 
 // Folders a sender may name ("sdmc:/3ds/app"): /3ds/ and /cias/ and what
-// is in them, except VitaDL's own folder. Never the root, /luma/ or anything
+// is in them, except EXP VITA's own folder. Never the root, /luma/ or anything
 // else the system or Luma3DS loads from. Every part must be a plain ASCII
 // name: no "." or "..", and no "~1", which on FAT can be another folder's
 // short name.
 bool sendFolderAllowed(const std::string &path);
 
-// Whether a sender's file may have this name: plain ASCII, never VitaDL.3dsx
+// Whether a sender's file may have this name: plain ASCII, never EXP VITA.3dsx
 // or boot.3dsx, the Homebrew Launcher's own name, and never a name like
 // "APP~1.CIA", which on FAT can be another file's short name.
 bool sentNameAllowed(const std::string &filename);
@@ -208,12 +208,12 @@ struct SentArchive {
 };
 // From the archive's entry paths (as archives::Entry has them) and its file
 // name. False when there is no one folder for it: two things in its 3ds
-// folder or none, or a name for that folder a sender may not use (VitaDL's,
+// folder or none, or a name for that folder a sender may not use (EXP VITA's,
 // a short name, one past ASCII, or one starting with a dot).
 bool sentArchive(const std::vector<std::string> &paths,
                  const std::string &filename, SentArchive &out);
 // Where an entry goes, relative to ArchiveTarget, or "" to leave it out:
-// anything not under top, VitaDL's folder and file, FIRMs, boot.3dsx, FAT
+// anything not under top, EXP VITA's folder and file, FIRMs, boot.3dsx, FAT
 // short names and names past ASCII. Used as archives::Options::place, on the
 // name each entry is written under, so an archive whose listing names one
 // thing and whose data another gets no further either way.

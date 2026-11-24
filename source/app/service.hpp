@@ -1,6 +1,6 @@
 #pragma once
 
-// The part of VitaDL that does the work, with no screen: the web page's
+// The part of EXP VITA that does the work, with no screen: the web page's
 // server on one thread, the downloads of the links it receives on another,
 // and a short list of what happened for the screen to show. The same code
 // runs on the Vita (source/vita/main.cpp) and on a PC (host/main_host.cpp).
@@ -30,6 +30,18 @@ struct Config {
     std::string version = "0.1.0";
     std::function<int64_t()> freeSpace;  // bytes, -1 when unknown
     std::function<int64_t()> totalSpace; // bytes, -1 when unknown
+    // Where the download history is kept between runs; "" keeps none.
+    std::string historyFile;
+};
+
+// One finished download, newest first in Service::history().
+struct HistoryEntry {
+    std::string url;
+    std::string name;
+    std::string path;  // where it was saved, when it was
+    std::string error; // why it failed, when it did
+    bool ok = false;
+    int64_t time = 0; // seconds since 1970
 };
 
 // One line of the activity list.
@@ -59,11 +71,29 @@ public:
     void stop();
 
     unsigned short port() const { return receiver_.webPort(); }
+    // Why the page is not on the port asked for, or "" when it is.
+    std::string portNote() const { return portNote_; }
     // The newest first, at most MaxActivities.
     std::vector<Activity> activities() const;
     size_t queued() const;
+    std::vector<std::string> queuedLinks() const;
+
+    // A link typed on the console: downloaded like one from the page.
+    void enqueue(const std::string &url);
+    // Stops the download in progress (the queue goes on).
+    void cancelCurrent();
+    // The download in progress, when there is one.
+    bool current(Activity &activity) const;
+
+    std::vector<HistoryEntry> history() const;
+    void removeHistory(size_t index);
+    void clearHistory();
+
+    // VPKs the web page asked to install; each is handed over once.
+    std::vector<std::string> takeInstallRequests();
 
     static constexpr size_t MaxActivities = 8;
+    static constexpr size_t MaxHistory = 100;
 
 private:
     static void *serveThread(void *self);
@@ -77,6 +107,7 @@ private:
 
     Config config_;
     net::Receiver receiver_;
+    std::string portNote_;
     pthread_t server_{};
     pthread_t downloader_{};
     bool running_ = false;
@@ -86,6 +117,14 @@ private:
     std::deque<Activity> activities_;
     std::deque<std::string> links_;
     std::string downloading_; // the name of the one in progress, or ""
+    uint32_t downloadingId_ = 0;
+    std::atomic<bool> cancelCurrent_{false};
+    std::vector<HistoryEntry> history_;
+    std::vector<std::string> installRequests_;
+
+    void loadHistory();
+    void saveHistory();
+    void remember(const HistoryEntry &entry);
     uint32_t nextId_ = 1;
     // An upload's activity, by the path it is going to.
     std::vector<std::pair<std::string, uint32_t>> uploads_;

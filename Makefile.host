@@ -1,15 +1,30 @@
-# Versão de teste para PC (Linux/macOS): o mesmo servidor e a mesma fila de
-# downloads do Vita, servindo uma pasta comum.
-#   make -f Makefile.host && ./build/vitadl_host /tmp/ux0 8080
+# EXP VITA no PC (Linux/macOS): o mesmo código do console, com uma pasta no
+# lugar de cada partição. Ver host/main_host.cpp para os modos.
+#   make -f Makefile.host && ./build/expvita_host --window --root /tmp/console
 CXX      ?= c++
+CC       ?= cc
+VERSION  := $(shell cat VERSION)
 CXXFLAGS ?= -std=c++17 -O1 -g -Wall -Wextra
-CPPFLAGS := -Isource/core -Isource/net -Isource/app -Isource/third_party/stb
-LDLIBS   := -lcurl -larchive -lzstd -lz -lpthread
-SRC      := host/main_host.cpp $(wildcard source/core/*.cpp source/net/*.cpp source/app/*.cpp)
+CFLAGS   ?= -O1 -g
+CPPFLAGS := -Isource/core -Isource/net -Isource/app -Isource/ui -Isource/platform \
+            -Isource/third_party/stb -Isource/third_party/qrcodegen \
+            -DEXPVITA_VERSION=\"$(VERSION)\" $(shell pkg-config --cflags sdl2 SDL2_ttf)
+LDLIBS   := $(shell pkg-config --libs sdl2 SDL2_ttf) -lcurl -larchive -lzstd -lz -lpthread
+SRC      := host/main_host.cpp source/platform/platform_host.cpp \
+            $(wildcard source/core/*.cpp source/net/*.cpp source/app/*.cpp source/ui/*.cpp)
+OBJ      := $(patsubst %.cpp,build/obj/%.o,$(SRC)) build/obj/qrcodegen.o
+HEADERS  := $(wildcard source/*/*.hpp)
 
-build/vitadl_host: $(SRC) $(wildcard source/*/*.hpp)
-	@mkdir -p build
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(SRC) -o $@ $(LDLIBS)
+build/expvita_host: $(OBJ)
+	$(CXX) $(OBJ) -o $@ $(LDLIBS)
+
+build/obj/%.o: %.cpp $(HEADERS) VERSION
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -c $< -o $@
+
+build/obj/qrcodegen.o: source/third_party/qrcodegen/qrcodegen.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:
 	rm -rf build

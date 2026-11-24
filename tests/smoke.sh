@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# Teste rápido da versão PC: sobe o VitaDL numa pasta temporária e confere
+# Teste rápido da versão PC: sobe o EXP VITA numa pasta temporária e confere
 # upload, listagem, download de volta, pastas, mover, apagar, a recusa de
 # pedidos de fora da página e o download de um link enviado pela página.
 #
 #   make -f Makefile.host && tests/smoke.sh
 set -euo pipefail
 
-BIN=${BIN:-./build/vitadl_host}
+BIN=${BIN:-./build/expvita_host}
 PORT=${PORT:-18080}
 FILES_PORT=${FILES_PORT:-18081}
 WORK=$(mktemp -d)
-ROOT="$WORK/ux0"
+CONSOLE="$WORK/console"
+ROOT="$CONSOLE/ux0"
 WWW="$WORK/www"
 mkdir -p "$ROOT/vpk" "$ROOT/data" "$WWW"
 
@@ -20,14 +21,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"$BIN" "$ROOT" "$PORT" >"$WORK/vitadl.log" 2>&1 &
+"$BIN" --serve --root "$CONSOLE" --port "$PORT" >"$WORK/vitadl.log" 2>&1 &
 SERVER=$!
 (cd "$WWW" && exec python3 -I -m http.server "$FILES_PORT" >/dev/null 2>&1) &
 FILES=$!
 sleep 1
 
 B="http://127.0.0.1:$PORT"
-C=(curl --noproxy '*' -sS -H "X-Requested-With: VitaDL")
+C=(curl --noproxy '*' -sS -H "X-Requested-With: EXPVITA")
 fail() { echo "FALHOU: $*"; cat "$WORK/vitadl.log"; exit 1; }
 sum() { sha256sum "$1" | cut -d' ' -f1; }
 
@@ -35,7 +36,7 @@ head -c 3000000 /dev/urandom >"$WORK/teste.bin"
 
 code=$(curl --noproxy '*' -s -o "$WORK/page.html" -w '%{http_code}' "$B/")
 [ "$code" = 200 ] || fail "página respondeu $code"
-grep -q '<title>VitaDL</title>' "$WORK/page.html" || fail "título da página"
+grep -q '<title>EXP VITA</title>' "$WORK/page.html" || fail "título da página"
 echo "ok  página"
 
 "${C[@]}" -X PUT --data-binary @"$WORK/teste.bin" "$B/api/file?path=/vpk/teste.bin" >/dev/null

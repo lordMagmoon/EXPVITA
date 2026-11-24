@@ -1,0 +1,56 @@
+# Percorre as telas do EXP VITA e tira capturas (ver host/main_host.cpp).
+wait 30
+shot 01-inicio
+press right
+shot 02-inicio-downloads
+press right
+shot 03-inicio-receber
+press left 2
+press cross
+shot 04-particoes
+press cross
+shot 05-ux0
+press down 6
+shot 06-ux0-arquivo
+press triangle
+shot 07-opcoes
+press circle
+press circle
+press circle
+press right 3
+press cross
+sleep 600
+wait 30
+shot 08-instalar
+press down
+sleep 600
+wait 30
+shot 09-instalar-aviso
+press cross
+shot 10-dialogo-instalar
+press circle
+press circle
+press right
+press cross
+shot 11-organizar
+press cross
+sleep 800
+wait 60
+shot 12-organizar-resultado
+press circle
+press right
+press cross
+shot 13-ajustes
+press circle
+press right
+press cross
+shot 14-sobre
+press circle
+screen downloads
+press square
+type https://github.com/TheOfficialFloW/VitaShell/releases/download/2.02/VitaShell.vpk
+sleep 1500
+press r
+shot 15-downloads-historico
+screen receive
+shot 16-receber

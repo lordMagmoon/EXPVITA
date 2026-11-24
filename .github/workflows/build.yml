@@ -20,8 +20,8 @@ jobs:
           cmake --build build-vita -j"$(nproc)"
       - uses: actions/upload-artifact@v4
         with:
-          name: VitaDL-vpk
-          path: build-vita/VitaDL.vpk
+          name: EXPVITA-vpk
+          path: build-vita/EXPVITA.vpk
           if-no-files-found: error
 
   pc:
@@ -30,10 +30,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install libraries
-        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev libarchive-dev libzstd-dev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev libarchive-dev libzstd-dev \
+            libsdl2-dev libsdl2-ttf-dev
       - name: Build
-        run: make -f Makefile.host
-      - name: Tests
+        run: make -f Makefile.host -j"$(nproc)"
+      - name: Installer and Auto Organize tests
+        run: tests/core_test.sh
+      - name: Web server tests
         run: tests/smoke.sh
 
   release:
@@ -46,7 +51,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: VitaDL-vpk
+          name: EXPVITA-vpk
       - uses: softprops/action-gh-release@v2
         with:
-          files: VitaDL.vpk
+          files: EXPVITA.vpk

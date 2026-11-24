@@ -27,7 +27,7 @@ struct Received {
     int replySocket = -1;
     // What a sender to /send asked for besides the links.
     remote::SendOptions options;
-    // Sent by VitaDL's own page (remote::fromOwnPage) rather than by another
+    // Sent by EXP VITA's own page (remote::fromOwnPage) rather than by another
     // site, which may have sent them without the person asking.
     bool ownPage = false;
 };
@@ -108,7 +108,7 @@ struct FileSharing {
     std::function<int64_t()> totalSpace; // bytes, or -1 when unknown
     // Unset reports "ready" with no text.
     std::function<ConsoleStatus()> status;
-    // The running VitaDL's version, to name its own CIAs (cia::versionText).
+    // The running EXP VITA's version, to name its own CIAs (cia::versionText).
     std::string appVersion;
     // The page's code editor, gzipped (romfs/web/editor.js.gz), served at
     // /editor.js. Empty, or unreadable, leaves the page its plain text box.

@@ -94,7 +94,7 @@ const char *statusText(int status)
 // be another file's or folder's short name (BOOT~1.FIR for boot.firm),
 // anything past ASCII, whose case FAT may fold in ways text::lower does not,
 // or an end in a space or a dot, which some FAT drivers drop, making it
-// another name ("VitaDL." is "VitaDL").
+// another name ("EXP VITA." is "EXP VITA").
 bool unsafeSentName(const std::string &name)
 {
     if (!name.empty() && (name.back() == ' ' || name.back() == '.')) {
@@ -279,7 +279,7 @@ std::string deviceName(const std::string &userAgent)
 
 bool uploadBatch(const HttpRequest &request, UploadBatch &out)
 {
-    const auto header = request.headers.find("x-vitadl-batch");
+    const auto header = request.headers.find("x-expvita-batch");
     if (header == request.headers.end()) {
         return false;
     }
@@ -439,7 +439,7 @@ bool toConsole(const HttpRequest &request)
 bool markedByPage(const HttpRequest &request)
 {
     const auto marker = request.headers.find("x-requested-with");
-    return marker != request.headers.end() && marker->second == "VitaDL";
+    return marker != request.headers.end() && marker->second == "EXPVITA";
 }
 
 } // namespace
@@ -451,7 +451,7 @@ bool apiRequestAllowed(const HttpRequest &request, std::string &why)
         return false;
     }
     if (request.method != "GET" && !markedByPage(request)) {
-        why = "Changes must come from the VitaDL page.";
+        why = "Changes must come from the EXP VITA page.";
         return false;
     }
     return true;
@@ -742,7 +742,7 @@ bool sentExtraction(const archives::Listing &listing,
         return sentArchivePlace(archive, path, directory);
     };
     // libarchive takes a ZIP's names from its local headers, which need not
-    // be the ones its listing showed; VitaDL's own reader writes the listing's.
+    // be the ones its listing showed; EXP VITA's own reader writes the listing's.
     if (listing.format == "ZIP" && !listing.ownZip) {
         options.only = std::move(paths);
     }

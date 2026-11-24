@@ -1,99 +1,89 @@
 <p align="center">
-  <img src="assets/icon-source.png" width="96" alt="VitaDL">
+  <img src="assets/brand/logo-full.png" width="380" alt="EXP VITA — File Explorer">
 </p>
 
-<h1 align="center">VitaDL</h1>
-
-<p align="center"><b>Send files to your PS Vita by dragging them onto a web page. No FTP, no FileZilla, no cable.</b></p>
+<p align="center"><b>Gerenciador de arquivos para PS Vita com transferência por Wi-Fi arrastando arquivos para uma página web, downloads por link, instalador de VPK e Auto Organizar.</b></p>
 
 ---
 
-VitaDL is a PS Vita homebrew app. Open it and the Vita shows an address
-(e.g. `http://192.168.0.15/`) and a QR code. Open that address in your
-computer's or phone's browser, on the same Wi-Fi:
+## O que ele faz
 
-- **Drag files or folders** onto the page and they're copied to `ux0:`.
-- **Browse the memory card**: download, rename, move, copy, delete, create folders, edit text files.
-- **Paste links** (`https://...`) and the Vita downloads them by itself to `ux0:/download/`, split across up to 4 connections, with resume.
-
-It's a port of [3dsDL](https://github.com/ankushKun/3dsDL) (Nintendo 3DS) by
-ankushKun: the web page, the server and the download engine are 3dsDL's,
-adapted to the Vita.
-
-## Installation
-
-1. Download `VitaDL.vpk` from [Releases](https://github.com/lordMagmoon/VitaDL/releases)
-   (or from the **Actions** tab → latest build → *VitaDL-vpk*).
-2. Copy it to the Vita and install it with VitaShell.
-3. Open VitaDL from the LiveArea with Wi-Fi on.
-
-You need a Vita with HENkaku/h-encore (any homebrew-enabled firmware).
-
-## Usage
-
-| On the Vita | In the browser |
+| Tela | O que faz |
 |---|---|
-| Open VitaDL and leave it open | Open the address shown on screen (or scan the QR code) |
-| See each file arrive in the *Activity* list | Drag files into the folder you want |
-| START exits | *Send Links* for the Vita to download |
+| **Arquivos** | Navega por todas as partições (ux0, ur0, uma0, imc0…). Copiar, recortar, colar, renomear, apagar, nova pasta, marcar vários (□), propriedades, extrair ZIP/7z/RAR e instalar VPK. Partições do sistema (vs0, os0…) ficam só leitura. |
+| **Receber** | Mostra o endereço (só o IP, quando o Vita aceita a porta 80) e um QR code. No navegador do PC ou celular: arraste arquivos para a página, navegue no cartão, baixe, mova, apague, edite texto, e mande instalar VPKs. |
+| **Downloads** | Digite um link no teclado do Vita (□) ou cole na página. Fila, download em até 4 conexões com retomada e **histórico** salvo. |
+| **Instalar VPK** | Lista os VPKs em `ux0:`, `ux0:/vpk` e `ux0:/download` (e nas outras partições), com nome, Title ID e versão. Instala pelo mesmo método do VitaShell e avisa antes de apps com acesso estendido. |
+| **Auto Organizar** | Encontra arquivos soltos na raiz do `ux0:` (e sugere a pasta certa), pastas vazias fora das pastas do sistema, e **ports sem os dados**: lê o `eboot.bin` de cada app instalado, descobre que pasta `ux0:data/...` ele usa e avisa se ela falta ou está vazia. Nada muda sem você confirmar. |
+| **Ajustes** | Idioma (automático, português, inglês), arquivos ocultos, ordenação, aviso de instalação. |
 
-> **Note:** for now, anyone on the same Wi-Fi network can access `ux0:`
-> while VitaDL is open, just like VitaShell's FTP. Close it when you're not
-> using it. A "Allow this device?" confirmation on the Vita is on the roadmap.
+Interface no estilo PS4/PS5, em português ou inglês conforme o idioma do Vita.
 
-## Building
+## Instalação
 
-### VPK (needs [VitaSDK](https://vitasdk.org))
+1. Baixe o `EXPVITA.vpk` em [Releases](https://github.com/lordMagmoon/VitaDL/releases), ou na aba **Actions** → último build → artefato *EXPVITA-vpk*.
+2. Instale com o VitaShell. Ele avisa que o app pede acesso estendido: o EXP VITA precisa disso para instalar VPKs e acessar as outras partições, como o próprio VitaShell.
+3. Em **Configurações → HENkaku Settings**, deixe **"Enable Unsafe Homebrew"** ligado (necessário para instalar VPKs).
+
+## Controles
+
+| Botão | Ação |
+|---|---|
+| ✕ | Abrir / confirmar |
+| ○ | Voltar |
+| △ | Opções |
+| □ | Marcar (Arquivos) · Adicionar link (Downloads) |
+| L / R | Página acima/abaixo · trocar aba |
+| START | Fechar (na tela inicial) |
+
+Em consoles japoneses, ✕ e ○ seguem a configuração do sistema.
+
+## Compilando
+
+### VPK (precisa do [VitaSDK](https://vitasdk.org))
 
 ```sh
 cmake -B build-vita && cmake --build build-vita
-# result: build-vita/VitaDL.vpk
+# resultado: build-vita/EXPVITA.vpk
 ```
 
-Or just push to GitHub: Actions builds the `.vpk` in the official VitaSDK
-image. A `v0.1.0`-style tag creates a Release with the `.vpk` attached.
+Ou só faça push: o GitHub Actions compila o VPK na imagem oficial do VitaSDK. Uma tag `v0.2.0` cria uma Release com o VPK.
 
-### PC version (for testing without the console)
-
-The same server and download queue, serving an ordinary folder:
+### Versão PC (mesmo código, para testar sem o console)
 
 ```sh
-sudo apt install libcurl4-openssl-dev libarchive-dev libzstd-dev
+sudo apt install libcurl4-openssl-dev libarchive-dev libzstd-dev libsdl2-dev libsdl2-ttf-dev
 make -f Makefile.host
-./build/vitadl_host /tmp/ux0 8080     # open http://127.0.0.1:8080/
-tests/smoke.sh                         # automated tests
+./build/expvita_host --window --root /tmp/console     # interface numa janela
+tests/core_test.sh && tests/smoke.sh                   # testes
 ```
 
-## Layout
+`/tmp/console/ux0`, `/tmp/console/ur0`… fazem o papel das partições. Na janela: setas, Z = ✕, X = ○, A = □, S = △, Q/W = L/R, Enter = START.
 
-| Folder | What it is |
+## Organização do código
+
+| Pasta | O que é |
 |---|---|
-| `source/core`, `source/net` | Portable 3dsDL code: web page, HTTP server, file operations, download engine |
-| `source/app` | `Service`: server + download queue + activity list (shared by Vita and PC) |
-| `source/vita` | Vita screen (vita2d), network, power |
-| `host` | PC version |
-| `assets` | Icon, LiveArea, CA certificates (Mozilla) for HTTPS |
+| `source/core`, `source/net` | Código portátil do 3dsDL: página web, servidor HTTP, operações de arquivo, motor de download, ZIP/7z/RAR |
+| `source/app` | Serviço (servidor + fila + histórico), instalador de VPK, Auto Organizar |
+| `source/ui` | Interface (SDL2): telas, menu, diálogos |
+| `source/platform` | O que muda entre Vita e PC (`platform_vita.cpp` / `platform_host.cpp`) |
+| `host`, `tests` | Versão PC, testes automatizados e roteiro de capturas de tela |
+| `assets` | Logo, LiveArea, ícones, fonte, certificados |
 
-## Roadmap
+## Próximas fases
 
-- [x] Web page with drag and drop and a memory-card file manager
-- [x] Downloads of links sent from the page, with multiple connections and resume
-- [x] Screen with the address, QR code and activity
-- [ ] Install `.vpk` straight from the page and from downloads (ScePromoterUtil)
-- [ ] Confirm on the Vita before allowing a new device
-- [ ] Read a QR code with the rear camera to download a link
-- [ ] Type a link on the Vita (IME)
-- [ ] Access `uma0:`/`imc0:` and other partitions
-- [ ] Translate the page and the app (PT-BR)
+- [ ] Visualizadores: imagem, texto, hexadecimal
+- [ ] Compactar em ZIP, FTP, atualizar LiveArea, busca
+- [ ] Montar USB e descriptografar PFS (plugins de kernel do VitaShell)
+- [ ] Player de áudio, QR pela câmera
+- [ ] Confirmar no Vita antes de liberar um novo aparelho na página web
+- [ ] Toque na tela
 
-## License
+## Créditos e licença
 
-GPLv3, the same as 3dsDL. Bundled components keep their licenses:
-[QR Code generator](https://www.nayuki.io/page/qr-code-generator-library) (MIT),
-[stb_image](https://github.com/nothings/stb) (public domain/MIT),
-the [Mozilla CA bundle](https://curl.se/docs/caextract.html) (MPL 2.0).
+GPLv3. Veja `NOTICE` para o que veio de onde.
 
-## Credits
-
-- [3dsDL](https://github.com/ankushKun/3dsDL) by ankushKun: page, server and download engine.
-- [VitaSDK](https://vitasdk.org) and [vita2d](https://github.com/xerpi/libvita2d) by xerpi.
+- [3dsDL](https://github.com/ankushKun/3dsDL) de **ankushKun**: página web, servidor e motor de download.
+- [VitaShell](https://github.com/TheOfficialFloW/VitaShell) de **TheFloW**: método de instalação de VPK e o `head.bin`.
+- [VitaSDK](https://vitasdk.org), SDL2, libcurl, libarchive, fonte [Inter](https://rsms.me/inter/) (OFL), ícones [Lucide](https://lucide.dev) (ISC), [QR Code generator](https://www.nayuki.io/page/qr-code-generator-library) (MIT).

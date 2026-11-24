@@ -1,0 +1,136 @@
+#pragma once
+
+// Desenho do EXP VITA sobre o SDL2: retângulos arredondados, brilho de foco,
+// texto com a fonte Inter (em cache), ícones brancos tingidos na hora,
+// imagens PNG, o fundo e QR codes. O mesmo código desenha na tela do Vita e,
+// no PC, numa janela ou numa imagem para conferir o visual.
+
+#include <SDL2/SDL.h>
+#include <SDL2/SDL_ttf.h>
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace ui {
+
+struct Color {
+    uint8_t r = 255, g = 255, b = 255, a = 255;
+    Color withAlpha(uint8_t alpha) const { return Color{r, g, b, alpha}; }
+    Color fade(float factor) const
+    {
+        return Color{r, g, b, static_cast<uint8_t>(a * factor)};
+    }
+};
+
+constexpr Color rgb(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255)
+{
+    return Color{r, g, b, a};
+}
+
+enum class Weight { Light, Regular, SemiBold };
+enum class Align { Left, Center, Right };
+
+struct Font {
+    int size = 18;
+    Weight weight = Weight::Regular;
+};
+
+class Gfx {
+public:
+    static constexpr int Width = 960;
+    static constexpr int Height = 544;
+
+    bool init(SDL_Renderer *renderer, std::string &error);
+    void shutdown();
+    // Called once a frame, after drawing: drops text not drawn for a while.
+    void endFrame();
+
+    void clear();
+    void background();
+
+    void rect(float x, float y, float w, float h, Color color);
+    void round(float x, float y, float w, float h, float radius, Color color);
+    // A rounded outline of the given thickness.
+    void outline(float x, float y, float w, float h, float radius, float thickness,
+                 Color color);
+    // A soft light around a box, for what has the focus.
+    void glow(float x, float y, float w, float h, float radius, Color color,
+              float spread);
+    // A horizontal bar: track and the part done (0..1).
+    void bar(float x, float y, float w, float h, float part, Color track, Color fill);
+
+    // Draws text and returns its width. maxWidth > 0 cuts it with "…".
+    int text(const std::string &value, float x, float y, Font font, Color color,
+             Align align = Align::Left, int maxWidth = 0);
+    int textWidth(const std::string &value, Font font);
+    int lineHeight(Font font);
+    std::string fit(const std::string &value, Font font, int maxWidth);
+    // Lines of at most maxWidth, breaking between words.
+    std::vector<std::string> wrap(const std::string &value, Font font, int maxWidth);
+    // Draws wrapped text, at most maxLines, and returns the height used.
+    int paragraph(const std::string &value, float x, float y, Font font, Color color,
+                  int maxWidth, int maxLines = 99, float spacing = 1.35f);
+
+    void icon(const std::string &name, float x, float y, float size, Color color);
+    // A PNG from the assets, drawn at w x h (0 keeps its size).
+    void image(const std::string &name, float x, float y, float w = 0, float h = 0,
+               uint8_t alpha = 255);
+    SDL_Point imageSize(const std::string &name);
+
+    void qr(const std::string &textToEncode, float x, float y, float size);
+
+    SDL_Renderer *renderer() const { return renderer_; }
+
+private:
+    struct Text {
+        SDL_Texture *texture = nullptr;
+        int w = 0, h = 0;
+        unsigned lastUsed = 0;
+    };
+    struct Picture {
+        SDL_Texture *texture = nullptr;
+        int w = 0, h = 0;
+    };
+
+    TTF_Font *font(Font font);
+    Text *render(const std::string &value, Font font);
+    Picture *picture(const std::string &path);
+    SDL_Texture *makeDisc(int size);
+    SDL_Texture *ring(int radius, int thickness);
+    SDL_Texture *makeBackground();
+
+    SDL_Renderer *renderer_ = nullptr;
+    SDL_Texture *disc_ = nullptr;
+    SDL_Texture *background_ = nullptr;
+    std::map<int, TTF_Font *> fonts_;
+    std::map<std::string, Text> texts_;
+    std::map<std::string, Picture> pictures_;
+    std::map<int, SDL_Texture *> rings_;
+    unsigned frame_ = 0;
+
+    std::string qrText_;
+    std::vector<bool> qrModules_;
+    int qrSize_ = 0;
+};
+
+// The palette, close to the PS5's: deep blue, white text, a bright blue for
+// what is chosen.
+namespace palette {
+constexpr Color Text = rgb(244, 247, 252);
+constexpr Color Muted = rgb(160, 176, 204);
+constexpr Color Faint = rgb(102, 120, 152);
+constexpr Color Accent = rgb(64, 156, 255);
+constexpr Color AccentSoft = rgb(64, 156, 255, 60);
+constexpr Color Good = rgb(76, 205, 134);
+constexpr Color Warn = rgb(255, 184, 77);
+constexpr Color Bad = rgb(255, 99, 99);
+constexpr Color Card = rgb(255, 255, 255, 18);
+constexpr Color CardHover = rgb(255, 255, 255, 36);
+constexpr Color Line = rgb(255, 255, 255, 26);
+constexpr Color Panel = rgb(10, 22, 44, 245);
+constexpr Color Shade = rgb(2, 6, 14, 170);
+} // namespace palette
+
+} // namespace ui

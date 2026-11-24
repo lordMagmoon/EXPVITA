@@ -351,7 +351,7 @@ bool begin(Transfer &transfer, Connection &lead)
 
     if (transfer.total > request.maxFileSize) {
         transfer.failure = "The file is " + units::bytes(transfer.total) +
-                           ", but the SD card's FAT32 format cannot store "
+                           ", but the memory card's FAT format cannot store "
                            "files of 4 GiB or more.";
         return false;
     }
@@ -1193,7 +1193,7 @@ std::string describeFailure(int curlCode, long httpStatus,
         if (mentions("NOT_TRUSTED") || mentions("self-signed") ||
             mentions("self signed") || mentions("local issuer")) {
             return "The server's certificate is not signed by an authority "
-                   "3dsDL trusts.";
+                   "EXP VITA trusts.";
         }
         return "The server's certificate could not be verified. If the "
                "console's date and time are wrong, fix them with Check "
@@ -1201,11 +1201,11 @@ std::string describeFailure(int curlCode, long httpStatus,
     case CURLE_SSL_CONNECT_ERROR:
         return "The secure connection to the server failed.";
     case CURLE_SSL_CACERT_BADFILE:
-        return "3dsDL could not load its certificate store.";
+        return "EXP VITA could not load its certificate store.";
     case CURLE_TOO_MANY_REDIRECTS:
         return "The link redirected too many times.";
     case CURLE_FILESIZE_EXCEEDED:
-        return "The file is too large for the SD card's FAT32 format "
+        return "The file is too large for the memory card's FAT format "
                "(4 GiB or more).";
     case CURLE_PARTIAL_FILE:
     case CURLE_RECV_ERROR:

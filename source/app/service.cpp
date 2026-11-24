@@ -6,7 +6,9 @@
 
 #include <unistd.h>
 
+#include <cstdlib>
 #include <ctime>
+#include <sstream>
 
 namespace app {
 
@@ -24,12 +26,12 @@ std::string baseName(const std::string &path)
 
 class Progress : public net::Observer {
 public:
-    Progress(const std::atomic<bool> &stopping,
+    Progress(const std::atomic<bool> &stopping, const std::atomic<bool> &cancel,
              std::function<void(uint64_t, uint64_t)> report)
-        : stopping_(stopping), report_(std::move(report))
+        : stopping_(stopping), cancel_(cancel), report_(std::move(report))
     {
     }
-    bool cancelRequested() override { return stopping_.load(); }
+    bool cancelRequested() override { return stopping_.load() || cancel_.load(); }
     void onProgress(uint64_t received, uint64_t total) override
     {
         report_(received, total);
@@ -37,6 +39,7 @@ public:
 
 private:
     const std::atomic<bool> &stopping_;
+    const std::atomic<bool> &cancel_;
     std::function<void(uint64_t, uint64_t)> report_;
 };
 
@@ -49,14 +52,24 @@ bool Service::start(const Config &config, std::string &error)
     stop();
     config_ = config;
     stopping_ = false;
+    loadHistory();
     fs::makeDirectories(config_.downloads);
     if (!config_.stagingFolder.empty()) {
         fs::makeDirectories(config_.stagingFolder);
     }
-    // VitaDL does not speak FBI's protocol; port 0 only takes a free port
+    // EXP VITA does not speak FBI's protocol; port 0 only takes a free port
     // nobody sends anything to.
-    if (!receiver_.open(0, config_.port, config_.fallbackPort, error)) {
-        return false;
+    portNote_.clear();
+    std::string first;
+    if (!receiver_.open(0, config_.port, 0, first)) {
+        if (config_.fallbackPort == 0 ||
+            !receiver_.open(0, config_.fallbackPort, 0, error)) {
+            if (error.empty()) {
+                error = first;
+            }
+            return false;
+        }
+        portNote_ = first;
     }
 
     net::FileSharing sharing;
@@ -136,7 +149,7 @@ bool Service::start(const Config &config, std::string &error)
             pthread_join(server_, nullptr);
         }
         receiver_.close();
-        error = "Could not start VitaDL's threads.";
+        error = "Could not start EXP VITA's threads.";
         return false;
     }
     running_ = true;
@@ -176,7 +189,7 @@ void Service::serve()
         }
         net::finishReceived(received);
         // 3dsDL asks on the console before taking links that another website
-        // sent; VitaDL has no such question yet, so it takes only its own
+        // sent; EXP VITA has no such question yet, so it takes only its own
         // page's.
         if (!received.ownPage) {
             continue;
@@ -184,6 +197,9 @@ void Service::serve()
         std::lock_guard<std::mutex> lock(mutex_);
         for (const std::string &link : received.links) {
             links_.push_back(link);
+        }
+        for (const std::string &path : received.install) {
+            installRequests_.push_back(path);
         }
     }
 }
@@ -212,18 +228,20 @@ void Service::downloadAll()
         {
             std::lock_guard<std::mutex> lock(mutex_);
             downloading_ = link;
+            downloadingId_ = id;
         }
+        cancelCurrent_ = false;
 
         net::Request request;
         request.url = link;
         request.folder = config_.downloads;
         request.caFile = config_.caFile;
-        request.userAgent = "VitaDL/" + config_.version;
+        request.userAgent = "EXPVITA/" + config_.version;
         request.connections = 4;
         request.freeSpace = [this](const std::string &) {
             return config_.freeSpace ? config_.freeSpace() : -1;
         };
-        Progress progress(stopping_, [this, id](uint64_t done, uint64_t total) {
+        Progress progress(stopping_, cancelCurrent_, [this, id](uint64_t done, uint64_t total) {
             update(id, [&](Activity &a) {
                 a.done = done;
                 a.total = total;
@@ -232,10 +250,19 @@ void Service::downloadAll()
         });
         const net::Result result = net::download(request, progress);
 
+        HistoryEntry entry;
+        entry.url = link;
+        entry.time = static_cast<int64_t>(std::time(nullptr));
         if (result.outcome == net::Outcome::Completed) {
             const finalize::Result saved = finalize::commit(
                 result.partPath, request.folder, result.filename, false,
                 static_cast<int64_t>(std::time(nullptr)));
+            entry.ok = saved.ok;
+            entry.name = baseName(saved.path);
+            entry.path = saved.path;
+            if (!saved.ok) {
+                entry.error = saved.message;
+            }
             update(id, [&](Activity &a) {
                 a.name = baseName(saved.path);
                 a.detail = saved.path;
@@ -254,9 +281,14 @@ void Service::downloadAll()
                                : result.message;
                 a.state = Activity::State::Failed;
             });
+            entry.name = result.filename.empty() ? baseName(link) : result.filename;
+            entry.error = result.outcome == net::Outcome::Cancelled ? "Stopped"
+                                                                     : result.message;
         }
+        remember(entry);
         std::lock_guard<std::mutex> lock(mutex_);
         downloading_.clear();
+        downloadingId_ = 0;
     }
 }
 
@@ -286,6 +318,154 @@ std::vector<Activity> Service::activities() const
 {
     std::lock_guard<std::mutex> lock(mutex_);
     return std::vector<Activity>(activities_.begin(), activities_.end());
+}
+
+std::vector<std::string> Service::queuedLinks() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return std::vector<std::string>(links_.begin(), links_.end());
+}
+
+void Service::enqueue(const std::string &url)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    links_.push_back(url);
+}
+
+void Service::cancelCurrent() { cancelCurrent_ = true; }
+
+bool Service::current(Activity &activity) const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (downloadingId_ == 0) {
+        return false;
+    }
+    for (const Activity &a : activities_) {
+        if (a.id == downloadingId_) {
+            activity = a;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<HistoryEntry> Service::history() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return history_;
+}
+
+void Service::removeHistory(size_t index)
+{
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (index >= history_.size()) {
+            return;
+        }
+        history_.erase(history_.begin() + static_cast<long>(index));
+    }
+    saveHistory();
+}
+
+void Service::clearHistory()
+{
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        history_.clear();
+    }
+    saveHistory();
+}
+
+std::vector<std::string> Service::takeInstallRequests()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::string> taken;
+    taken.swap(installRequests_);
+    return taken;
+}
+
+void Service::remember(const HistoryEntry &entry)
+{
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        history_.insert(history_.begin(), entry);
+        if (history_.size() > MaxHistory) {
+            history_.resize(MaxHistory);
+        }
+    }
+    saveHistory();
+}
+
+namespace {
+
+// Tabs and line breaks would break a line of the history file.
+std::string clean(const std::string &value)
+{
+    std::string out = value;
+    for (char &c : out) {
+        if (c == '\t' || c == '\n' || c == '\r') {
+            c = ' ';
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+void Service::loadHistory()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    history_.clear();
+    std::string data;
+    if (config_.historyFile.empty() || !fs::readFile(config_.historyFile, data)) {
+        return;
+    }
+    std::istringstream lines(data);
+    std::string line;
+    while (std::getline(lines, line) && history_.size() < MaxHistory) {
+        std::vector<std::string> parts;
+        size_t start = 0;
+        while (true) {
+            const size_t tab = line.find('\t', start);
+            parts.push_back(line.substr(start, tab == std::string::npos ? std::string::npos : tab - start));
+            if (tab == std::string::npos) {
+                break;
+            }
+            start = tab + 1;
+        }
+        if (parts.size() < 6) {
+            continue;
+        }
+        HistoryEntry entry;
+        entry.time = std::strtoll(parts[0].c_str(), nullptr, 10);
+        entry.ok = parts[1] == "1";
+        entry.url = parts[2];
+        entry.name = parts[3];
+        entry.path = parts[4];
+        entry.error = parts[5];
+        history_.push_back(entry);
+    }
+}
+
+void Service::saveHistory()
+{
+    if (config_.historyFile.empty()) {
+        return;
+    }
+    std::string data;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const HistoryEntry &e : history_) {
+            data += std::to_string(e.time) + '\t' + (e.ok ? "1" : "0") + '\t' +
+                    clean(e.url) + '\t' + clean(e.name) + '\t' + clean(e.path) +
+                    '\t' + clean(e.error) + '\n';
+        }
+    }
+    const size_t slash = config_.historyFile.find_last_of('/');
+    if (slash != std::string::npos) {
+        fs::makeDirectories(config_.historyFile.substr(0, slash));
+    }
+    fs::writeFile(config_.historyFile, data);
 }
 
 size_t Service::queued() const
