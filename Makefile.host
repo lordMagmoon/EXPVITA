@@ -1,0 +1,15 @@
+# Versão de teste para PC (Linux/macOS): o mesmo servidor e a mesma fila de
+# downloads do Vita, servindo uma pasta comum.
+#   make -f Makefile.host && ./build/vitadl_host /tmp/ux0 8080
+CXX      ?= c++
+CXXFLAGS ?= -std=c++17 -O1 -g -Wall -Wextra
+CPPFLAGS := -Isource/core -Isource/net -Isource/app -Isource/third_party/stb
+LDLIBS   := -lcurl -larchive -lzstd -lz -lpthread
+SRC      := host/main_host.cpp $(wildcard source/core/*.cpp source/net/*.cpp source/app/*.cpp)
+
+build/vitadl_host: $(SRC) $(wildcard source/*/*.hpp)
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(SRC) -o $@ $(LDLIBS)
+
+clean:
+	rm -rf build

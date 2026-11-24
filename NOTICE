@@ -1,0 +1,13 @@
+VitaDL
+Copyright (C) 2026 lordMagmoon
+
+The files in source/core and source/net, and source/third_party, come from
+3dsDL (https://github.com/ankushKun/3dsDL), Copyright (C) ankushKun, GPLv3.
+They were modified for the PS Vita on 2026-11-24: names and texts (3DS ->
+Vita, sdmc: -> ux0:), the page's icon, the folders links may be saved in,
+installable files (CIA -> VPK) and the page's protected folders.
+
+This program is free software: you can redistribute it and/or modify it
+under the terms of the GNU General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option)
+any later version. See LICENSE.
