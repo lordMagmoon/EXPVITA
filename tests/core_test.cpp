@@ -126,6 +126,40 @@ int main(int argc, char **argv)
               report.count(organize::Kind::EmptyData) == 0,
           "com os dados no lugar, nada é avisado");
 
+    // Um jogo oficial: eboot.bin criptografado. Mesmo que os bytes pareçam
+    // um caminho, não se lê (era o que levava minutos por jogo).
+    {
+        std::string self(0x300, '\0');
+        self.replace(0, 4, std::string("SCE\0", 4));
+        const auto put64 = [&](size_t at, uint64_t v) {
+            for (int i = 0; i < 8; ++i) self[at + i] = char((v >> (8 * i)) & 0xff);
+        };
+        put64(0x40, 0x100);
+        put64(0x58, 0x140);
+        self[0x100 + 0x2C] = 1;
+        const std::string body = "....ux0:data/secreto/x....";
+        put64(0x140, 0x200);
+        put64(0x148, body.size());
+        put64(0x150, 1); // sem compressão
+        put64(0x158, 1); // criptografado
+        self.replace(0x200, body.size(), body);
+        fs::writeFile(root + "/retail_eboot.bin", self);
+        check(organize::dataFoldersIn(root + "/retail_eboot.bin").empty(),
+              "eboot criptografado (jogo oficial) é pulado");
+    }
+
+    // Subpasta vazia dentro da pasta de dados de um app: é do app, fica.
+    fs::makeDirectories(ux0 + "/data/gtasa/saves");
+    {
+        const auto again = organize::scan(ux0);
+        bool inner = false;
+        for (const auto &f : again.findings) {
+            inner |= f.kind == organize::Kind::EmptyFolder &&
+                     f.path.find("/data/gtasa/") != std::string::npos;
+        }
+        check(!inner, "subpasta vazia dentro de ux0:data/<app> não é oferecida para apagar");
+    }
+
     // Um eboot.bin de port grande: lido em pedaços, sem caber na memória, e
     // com um nome cortado entre dois pedaços.
     const auto big = organize::dataFoldersIn(argv[4]);

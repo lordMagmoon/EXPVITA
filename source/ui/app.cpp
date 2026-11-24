@@ -1456,10 +1456,19 @@ struct App::State {
                 *result = organize::scan(
                     platform::mainRoot(),
                     [&job](const std::string &step, unsigned done, unsigned total) {
-                        job.progress(done, total,
-                                     step == "apps"    ? L("Checking apps…", "Verificando apps…")
-                                     : step == "files" ? L("Loose files…", "Arquivos soltos…")
-                                                       : L("Empty folders…", "Pastas vazias…"));
+                        std::string label;
+                        if (step == "apps") {
+                            label = std::string(L("Checking apps… ", "Verificando apps… ")) +
+                                    std::to_string(done) + L(" of ", " de ") +
+                                    std::to_string(total);
+                        } else if (step == "files") {
+                            label = L("Loose files…", "Arquivos soltos…");
+                        } else {
+                            label = std::string(L("Looking for empty folders… ",
+                                                  "Procurando pastas vazias… ")) +
+                                    std::to_string(done) + L(" checked", " verificadas");
+                        }
+                        job.progress(done, total, label);
                     },
                     &job.cancel);
                 job.ok = !job.cancel;

@@ -8,6 +8,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <functional>
 #include <cstdio>
 #include <cstring>
 
@@ -68,26 +69,41 @@ bool emptyFolder(const std::string &path)
 }
 
 // Empty folders below folder, deepest first, depth levels down.
-void findEmpty(const std::string &folder, int depth, std::vector<std::string> &out,
-               const std::atomic<bool> *cancel)
+// Lists folder once and says whether it is empty. Going on down depth levels,
+// the empty folders below it are added to out, deepest first. visited counts
+// the folders listed, for the progress shown.
+bool findEmpty(const std::string &folder, int depth, std::vector<std::string> &out,
+               const std::atomic<bool> *cancel, unsigned &visited,
+               const std::function<void(unsigned)> &tick)
 {
-    if (depth <= 0 || (cancel != nullptr && cancel->load())) {
-        return;
+    if (cancel != nullptr && cancel->load()) {
+        return false;
     }
     bool ok = false;
-    for (const fs::Entry &entry : fs::listEntries(folder, &ok, true, false)) {
-        if (!entry.folder) {
+    const auto entries = fs::listEntries(folder, &ok, true, false);
+    ++visited;
+    if (tick && visited % 25 == 0) {
+        tick(visited);
+    }
+    if (!ok) {
+        return false;
+    }
+    if (entries.empty()) {
+        return true;
+    }
+    if (depth <= 0) {
+        return false;
+    }
+    for (const fs::Entry &entry : entries) {
+        if (!entry.folder || text::lower(entry.name).rfind("sce_", 0) == 0) {
             continue;
         }
         const std::string path = folder + "/" + entry.name;
-        if (text::lower(entry.name).rfind("sce_", 0) == 0) {
-            continue;
-        }
-        findEmpty(path, depth - 1, out, cancel);
-        if (emptyFolder(path)) {
+        if (findEmpty(path, depth - 1, out, cancel, visited, tick)) {
             out.push_back(path);
         }
     }
+    return false;
 }
 
 // Looks for "ux0:data/<name>" in bytes that arrive in pieces. A name that
@@ -245,10 +261,15 @@ std::set<std::string> dataFoldersIn(const std::string &ebootPath,
     unsigned char header[0x80];
     if (size < 0x80 || !readAt(file, 0, header, sizeof(header)) ||
         std::memcmp(header, "SCE\0", 4) != 0) {
-        scanPart(file, 0, size > 0 ? static_cast<uint64_t>(size) : 0, false, finder, cancel);
+        scanPart(file, 0, std::min<uint64_t>(size > 0 ? static_cast<uint64_t>(size) : 0,
+                                             96ull * 1024 * 1024),
+                 false, finder, cancel);
         std::fclose(file);
         return folders;
     }
+    // At most 96 MB of each eboot.bin: a port names its data folders in its
+    // read-only data, long before that.
+    uint64_t budget = 96ull * 1024 * 1024;
     const uint64_t elfOffset = le64(header + 0x40);
     const uint64_t sectionInfo = le64(header + 0x58);
     unsigned char count[2] = {0, 0};
@@ -264,11 +285,22 @@ std::set<std::string> dataFoldersIn(const std::string &ebootPath,
         const uint64_t offset = le64(entry);
         const uint64_t length = le64(entry + 8);
         const uint64_t compression = le64(entry + 16);
+        const uint64_t encryption = le64(entry + 24);
         if (offset > static_cast<uint64_t>(size) ||
             length > static_cast<uint64_t>(size) - offset) {
             continue;
         }
-        scanPart(file, offset, length, compression == 2, finder, cancel);
+        // Encrypted (a retail game's eboot.bin): nothing readable in it, and
+        // reading it is what took minutes per game.
+        if (encryption == 1) {
+            continue;
+        }
+        if (budget == 0) {
+            break;
+        }
+        const uint64_t take = std::min<uint64_t>(length, budget);
+        budget -= take;
+        scanPart(file, offset, take, compression == 2, finder, cancel);
     }
     std::fclose(file);
     return folders;
@@ -362,6 +394,12 @@ Report scan(const std::string &root,
         progress("folders", 0, 0);
     }
     std::vector<std::string> empty;
+    unsigned visited = 0;
+    const auto tick = [&progress](unsigned count) {
+        if (progress) {
+            progress("folders", count, 0);
+        }
+    };
     for (const fs::Entry &entry : top) {
         if (stopped()) {
             return report;
@@ -371,11 +409,14 @@ Report scan(const std::string &root,
         }
         const std::string path = root + "/" + entry.name;
         const std::string lower = text::lower(entry.name);
-        if (lower == "data" || lower == "download" || lower == "vpk") {
-            findEmpty(path, 3, empty, cancel);
+        if (lower == "data") {
+            // Only the folders right inside data: what is inside an app's
+            // own folder is the app's business, and may be needed empty.
+            findEmpty(path, 1, empty, cancel, visited, tick);
+        } else if (lower == "download" || lower == "vpk") {
+            findEmpty(path, 3, empty, cancel, visited, tick);
         } else if (!systemFolder(entry.name)) {
-            findEmpty(path, 3, empty, cancel);
-            if (emptyFolder(path)) {
+            if (findEmpty(path, 3, empty, cancel, visited, tick)) {
                 empty.push_back(path);
             }
         }
