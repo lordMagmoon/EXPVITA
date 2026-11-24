@@ -62,6 +62,8 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 target_link_libraries(${PROJECT_NAME}
   # Interface: SDL2 and fonts
   SDL2_ttf harfbuzz freetype png bz2 SDL2
+  # VitaSDK's SDL2 is built with vitaGL
+  vitaGL vitashark SceShaccCgExt mathneon taihen_stub SceShaccCg_stub
   # Network and archives
   curl ssl crypto archive zstd z
   # System

@@ -339,7 +339,7 @@ std::string clockText()
     SceDateTime time;
     std::memset(&time, 0, sizeof(time));
     sceRtcGetCurrentClockLocalTime(&time);
-    char text[8];
+    char text[16];
     std::snprintf(text, sizeof(text), "%02u:%02u", time.hour, time.minute);
     return text;
 }
