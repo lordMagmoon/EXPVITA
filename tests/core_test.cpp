@@ -199,6 +199,18 @@ int main(int argc, char **argv)
             check(library::launchUri(systems[0], systems[0].games[0]) ==
                       "psgm:play?titleid=PCSE00001",
                   "URI de jogo do Vita");
+            check(systems[2].games[0].coverUrl ==
+                      std::string(library::CoversBase) +
+                          "Retro/SNES/Covers/Chrono%20Trigger.png",
+                  "capa de SNES: endereço do RetroFlow (hexflow-covers)");
+            check(systems[0].games[0].coverUrl ==
+                      std::string(library::CoversBase) + "PSVita/PCSE00001.png" &&
+                      systems[0].games[0].coverFile ==
+                          ux0 + "/data/RetroFlow/COVERS/Sony - PlayStation Vita/PCSE00001.png",
+                  "capa de Vita: pelo Title ID, na pasta do RetroFlow");
+            check(library::urlName("Pokemon - Emerald (USA, Europe)") ==
+                      "Pokemon%20-%20Emerald%20%28USA%2C%20Europe%29",
+                  "nome codificado para o endereço");
         }
 
         // AutoBoot: só o boot.cfg muda; o config.txt é só lido.

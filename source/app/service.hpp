@@ -89,6 +89,9 @@ public:
     void removeHistory(size_t index);
     void clearHistory();
 
+    // The CA bundle downloads use, for other HTTPS requests.
+    const std::string &caFile() const { return config_.caFile; }
+
     // VPKs the web page asked to install; each is handed over once.
     std::vector<std::string> takeInstallRequests();
 

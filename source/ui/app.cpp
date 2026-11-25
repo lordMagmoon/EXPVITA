@@ -2,6 +2,7 @@
 
 #include "archives.hpp"
 #include "autoboot.hpp"
+#include "covers.hpp"
 #include "file_ops.hpp"
 #include "fs_util.hpp"
 #include "library.hpp"
@@ -26,6 +27,7 @@
 #include <unistd.h>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -1980,11 +1982,13 @@ struct App::State {
         drawTopBar(L("Files", "Arquivos"));
         // Where we are.
         g.icon(cwd.empty() ? "layers" : "hard-drive", 30, 66, 20, pal::Accent);
-        g.text(prettyPath(cwd), 58, 66, SmallStrong, pal::Text, Align::Left, 520);
+        int pathRoom = 538;
         if (!cwd.empty()) {
             const std::string count = std::to_string(entries.size()) + L(" items", " itens");
-            g.text(count, 596, 67, Small, pal::Faint, Align::Right);
+            pathRoom -= g.text(count, 596, 67, Small, pal::Faint, Align::Right) + 14;
         }
+        // A long path is cut with "…" before it reaches the item count.
+        g.text(prettyPath(cwd), 58, 66, SmallStrong, pal::Text, Align::Left, pathRoom);
 
         const float lx = 28, lw = 568;
         const int count = fileCount();
@@ -2532,6 +2536,57 @@ struct App::State {
         quit = true;
     }
 
+    void downloadCovers(const std::vector<library::System> &which)
+    {
+        const auto wanted = covers::missing(which);
+        if (wanted.empty()) {
+            say(L("Every game here already has its cover.",
+                  "Todos os jogos daqui já têm capa."));
+            return;
+        }
+        auto summary = std::make_shared<covers::Summary>();
+        const std::string caFile = service.caFile();
+        run(L("Downloading covers", "Baixando capas"),
+            [wanted, caFile, summary](Job &job) {
+                *summary = covers::download(
+                    wanted, caFile, job.cancel,
+                    [&job](size_t done, size_t total, const std::string &title) {
+                        // The Vita would sleep in the middle of a long list.
+                        platform::keepAwake();
+                        job.progress(done, total,
+                                     title.empty() ? "" : std::to_string(done + 1) + "/" +
+                                                              std::to_string(total) + "  " +
+                                                              title);
+                    });
+                job.ok = !summary->offline;
+            },
+            [this, summary](Job &job) {
+                const covers::Summary &r = *summary;
+                if (r.saved == 0 && (r.offline || (r.failed > 0 && r.notFound == 0))) {
+                    tell(L("No connection", "Sem conexão"),
+                         L("GitHub could not be reached. Check the Wi-Fi and try again. (",
+                           "Não deu para acessar o GitHub. Confira o Wi-Fi e tente de novo. (") +
+                             r.lastError + ")",
+                         false);
+                } else {
+                    std::string text = std::to_string(r.saved) +
+                                       L(" cover(s) downloaded", " capa(s) baixada(s)");
+                    if (r.notFound > 0) {
+                        text += ", " + std::to_string(r.notFound) +
+                                L(" not found online", " não encontrada(s) online");
+                    }
+                    if (r.failed > 0) {
+                        text += ", " + std::to_string(r.failed) + L(" failed", " com erro");
+                    }
+                    if (job.cancel) {
+                        text += L(" (stopped)", " (interrompido)");
+                    }
+                    say(text + ".", r.saved > 0);
+                }
+                scanLibrary();
+            });
+    }
+
     void gamesInput()
     {
         takeLibrary();
@@ -2582,6 +2637,22 @@ struct App::State {
                                      }});
                 }
             }
+            if (count > 0) {
+                const library::Game &game = systems[systemFocus].games[gameFocus];
+                if (!game.coverUrl.empty() && !fileops::exists(game.coverFile)) {
+                    const library::System one{systems[systemFocus].id, "", "", "",
+                                              systems[systemFocus].kind, {game}};
+                    items.push_back({L("Download this cover", "Baixar a capa deste jogo"),
+                                     "image", true, [this, one] { downloadCovers({one}); }});
+                }
+                const library::System here = systems[systemFocus];
+                items.push_back({L("Get covers: this system", "Baixar capas deste sistema"),
+                                 "download", !covers::missing({here}).empty(),
+                                 [this, here] { downloadCovers({here}); }});
+            }
+            items.push_back({L("Get covers: all systems", "Baixar capas de todos"),
+                             "download", !systems.empty(),
+                             [this] { downloadCovers(systems); }});
             items.push_back({L("Search again", "Procurar de novo"), "refresh-cw", true,
                              [this] { scanLibrary(); }});
             openMenu(count > 0 ? systems[systemFocus].games[gameFocus].title

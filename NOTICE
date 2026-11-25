@@ -25,6 +25,7 @@ Bundled under their own licenses:
 - Mozilla CA certificate bundle (assets/cacert.pem), MPL 2.0.
 
 RetroFlow (jimbob4000) — the games screen reads RetroFlow's ROM and cover
-folders and opens RetroArch games the same way it does.
+folders and opens RetroArch games the same way it does. Covers are downloaded from
+hexflow-covers (jimbob4000), the collection RetroFlow uses.
 AutoBoot (Rinnegatamante) — "Open when the Vita starts" writes the boot.cfg
 this plugin reads.

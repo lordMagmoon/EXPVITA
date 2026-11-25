@@ -10,7 +10,7 @@
 
 | Tela | O que faz |
 |---|---|
-| **Jogos** | Launcher: seus jogos de Vita e homebrews instalados, e os sistemas do **RetroArch** com ROMs nas pastas do RetroFlow (`ux0:data/RetroFlow/ROMS/<sistema>`), com as capas de `ux0:data/RetroFlow/COVERS/<sistema>`. L/R troca de sistema, ✕ abre o jogo (pelo RetroArch, igual ao RetroFlow). |
+| **Jogos** | Launcher: seus jogos de Vita e homebrews instalados, e os sistemas do **RetroArch** com ROMs nas pastas do RetroFlow (`ux0:data/RetroFlow/ROMS/<sistema>`), com as capas de `ux0:data/RetroFlow/COVERS/<sistema>`. L/R troca de sistema, ✕ abre o jogo (pelo RetroArch, igual ao RetroFlow). △ → **Baixar capas** (do jogo, do sistema ou de todos): baixa só as que faltam, da mesma fonte do RetroFlow ([hexflow-covers](https://github.com/jimbob4000/hexflow-covers)), e salva nas pastas do RetroFlow. Jogos de Vita e homebrew são achados pelo Title ID; ROMs, pelo nome do arquivo, que precisa ser o nome oficial (ex.: `Super Mario World (USA).sfc`). |
 | **Arquivos** | Navega por todas as partições (ux0, ur0, uma0, imc0…). Copiar, recortar, colar, renomear, apagar, nova pasta, marcar vários (□), propriedades, extrair ZIP/7z/RAR e instalar VPK. Partições do sistema (vs0, os0…) ficam só leitura. |
 | **Receber** | Mostra o endereço (só o IP, quando o Vita aceita a porta 80) e um QR code. No navegador do PC ou celular: arraste arquivos para a página, navegue no cartão, baixe, mova, apague, edite texto, e mande instalar VPKs. |
 | **Downloads** | Digite um link no teclado do Vita (□) ou cole na página. Fila, download em até 4 conexões com retomada e **histórico** salvo. |

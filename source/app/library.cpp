@@ -6,6 +6,7 @@
 #include "text.hpp"
 
 #include <algorithm>
+#include <cctype>
 
 namespace library {
 
@@ -15,44 +16,45 @@ namespace {
 // jimbob4000, index.lua: romsMainDir and RecommendedCores).
 struct Known {
     const char *id, *label, *folder, *core;
+    const char *online; // RetroFlow's folder in hexflow-covers/Covers, "" for none
 };
 
 const Known Systems[] = {
-    {"PS1", "PlayStation", "Sony - PlayStation - RetroArch", "pcsx_rearmed_libretro"},
-    {"SNES", "Super Nintendo", "Nintendo - Super Nintendo Entertainment System", "snes9x2005_libretro"},
-    {"NES", "NES", "Nintendo - Nintendo Entertainment System", "quicknes_libretro"},
-    {"GBA", "Game Boy Advance", "Nintendo - Game Boy Advance", "gpsp_libretro"},
-    {"GBC", "Game Boy Color", "Nintendo - Game Boy Color", "gambatte_libretro"},
-    {"GB", "Game Boy", "Nintendo - Game Boy", "gambatte_libretro"},
-    {"MD", "Mega Drive / Genesis", "Sega - Mega Drive - Genesis", "genesis_plus_gx_libretro"},
-    {"SMS", "Master System", "Sega - Master System - Mark III", "smsplus_libretro"},
-    {"GG", "Game Gear", "Sega - Game Gear", "smsplus_libretro"},
-    {"SEGA_CD", "Sega CD", "Sega - Mega-CD - Sega CD", "genesis_plus_gx_libretro"},
-    {"s32X", "Sega 32X", "Sega - 32X", "picodrive_libretro"},
-    {"PCE", "PC Engine", "NEC - PC Engine", "mednafen_pce_fast_libretro"},
-    {"PCECD", "PC Engine CD", "NEC - PC Engine CD", "mednafen_pce_fast_libretro"},
-    {"TG16", "TurboGrafx-16", "NEC - TurboGrafx 16", "mednafen_pce_fast_libretro"},
-    {"TGCD", "TurboGrafx-CD", "NEC - TurboGrafx CD", "mednafen_pce_fast_libretro"},
-    {"NEOGEO", "Neo Geo", "SNK - Neo Geo - FBA 2012", "fbalpha2012_neogeo_libretro"},
-    {"NGPC", "Neo Geo Pocket Color", "SNK - Neo Geo Pocket Color", "mednafen_ngp_libretro"},
-    {"FBA", "FBA 2012", "FBA 2012", "fbalpha2012_libretro"},
-    {"MAME_2003_PLUS", "MAME 2003 Plus", "MAME 2003 Plus", "mame2003_plus_libretro"},
-    {"MAME_2000", "MAME 2000", "MAME 2000", "mame2000_libretro"},
-    {"WSWAN", "WonderSwan", "Bandai - WonderSwan", "mednafen_wswan_libretro"},
-    {"WSWAN_COL", "WonderSwan Color", "Bandai - WonderSwan Color", "mednafen_wswan_libretro"},
-    {"ATARI_2600", "Atari 2600", "Atari - 2600", "stella2014_libretro"},
-    {"ATARI_5200", "Atari 5200", "Atari - 5200", "atari800_libretro"},
-    {"ATARI_7800", "Atari 7800", "Atari - 7800", "prosystem_libretro"},
-    {"ATARI_LYNX", "Atari Lynx", "Atari - Lynx", "handy_libretro"},
-    {"ATARI_ST", "Atari ST", "Atari - ST", "hatari_libretro"},
-    {"COLECOVISION", "ColecoVision", "Coleco - ColecoVision", "bluemsx_libretro"},
-    {"VECTREX", "Vectrex", "GCE - Vectrex", "vecx_libretro"},
-    {"C64", "Commodore 64", "Commodore - 64", "vice_x64_libretro"},
-    {"AMIGA", "Amiga", "Commodore - Amiga", "puae_libretro"},
-    {"MSX1", "MSX", "Microsoft - MSX", "fmsx_libretro"},
-    {"MSX2", "MSX2", "Microsoft - MSX2", "fmsx_libretro"},
-    {"ZXS", "ZX Spectrum", "Sinclair - ZX Spectrum", "fuse_libretro"},
-    {"DOS", "DOS", "DOS", "dosbox_pure_libretro"},
+    {"PS1", "PlayStation", "Sony - PlayStation - RetroArch", "pcsx_rearmed_libretro", ""},
+    {"SNES", "Super Nintendo", "Nintendo - Super Nintendo Entertainment System", "snes9x2005_libretro", "Retro/SNES/Covers"},
+    {"NES", "NES", "Nintendo - Nintendo Entertainment System", "quicknes_libretro", "Retro/NES/Covers"},
+    {"GBA", "Game Boy Advance", "Nintendo - Game Boy Advance", "gpsp_libretro", "Retro/GBA/Covers"},
+    {"GBC", "Game Boy Color", "Nintendo - Game Boy Color", "gambatte_libretro", "Retro/GBC/Covers"},
+    {"GB", "Game Boy", "Nintendo - Game Boy", "gambatte_libretro", "Retro/GB/Covers"},
+    {"MD", "Mega Drive / Genesis", "Sega - Mega Drive - Genesis", "genesis_plus_gx_libretro", "Retro/MD/Covers"},
+    {"SMS", "Master System", "Sega - Master System - Mark III", "smsplus_libretro", "Retro/SMS/Covers"},
+    {"GG", "Game Gear", "Sega - Game Gear", "smsplus_libretro", "Retro/GG/Covers"},
+    {"SEGA_CD", "Sega CD", "Sega - Mega-CD - Sega CD", "genesis_plus_gx_libretro", "Retro/SEGA_CD/Covers"},
+    {"s32X", "Sega 32X", "Sega - 32X", "picodrive_libretro", "Retro/32X/Covers"},
+    {"PCE", "PC Engine", "NEC - PC Engine", "mednafen_pce_fast_libretro", "Retro/PCE/Covers"},
+    {"PCECD", "PC Engine CD", "NEC - PC Engine CD", "mednafen_pce_fast_libretro", "Retro/PCE_CD/Covers"},
+    {"TG16", "TurboGrafx-16", "NEC - TurboGrafx 16", "mednafen_pce_fast_libretro", "Retro/TG16/Covers"},
+    {"TGCD", "TurboGrafx-CD", "NEC - TurboGrafx CD", "mednafen_pce_fast_libretro", "Retro/TG_CD/Covers"},
+    {"NEOGEO", "Neo Geo", "SNK - Neo Geo - FBA 2012", "fbalpha2012_neogeo_libretro", "Retro/NEOGEO/Covers"},
+    {"NGPC", "Neo Geo Pocket Color", "SNK - Neo Geo Pocket Color", "mednafen_ngp_libretro", "Retro/NEOGEO_PC/Covers"},
+    {"FBA", "FBA 2012", "FBA 2012", "fbalpha2012_libretro", "Retro/MAME/Covers"},
+    {"MAME_2003_PLUS", "MAME 2003 Plus", "MAME 2003 Plus", "mame2003_plus_libretro", "Retro/MAME/Covers"},
+    {"MAME_2000", "MAME 2000", "MAME 2000", "mame2000_libretro", "Retro/MAME/Covers"},
+    {"WSWAN", "WonderSwan", "Bandai - WonderSwan", "mednafen_wswan_libretro", "Retro/WSWAN/Covers"},
+    {"WSWAN_COL", "WonderSwan Color", "Bandai - WonderSwan Color", "mednafen_wswan_libretro", "Retro/WSWAN_COL/Covers"},
+    {"ATARI_2600", "Atari 2600", "Atari - 2600", "stella2014_libretro", "Retro/ATARI_2600/Covers"},
+    {"ATARI_5200", "Atari 5200", "Atari - 5200", "atari800_libretro", "Retro/ATARI_5200/Covers"},
+    {"ATARI_7800", "Atari 7800", "Atari - 7800", "prosystem_libretro", "Retro/ATARI_7800/Covers"},
+    {"ATARI_LYNX", "Atari Lynx", "Atari - Lynx", "handy_libretro", "Retro/ATARI_LYNX/Covers"},
+    {"ATARI_ST", "Atari ST", "Atari - ST", "hatari_libretro", "Retro/ATARI_ST/Covers"},
+    {"COLECOVISION", "ColecoVision", "Coleco - ColecoVision", "bluemsx_libretro", "Retro/COLECOVISION/Covers"},
+    {"VECTREX", "Vectrex", "GCE - Vectrex", "vecx_libretro", "Retro/VECTREX/Covers"},
+    {"C64", "Commodore 64", "Commodore - 64", "vice_x64_libretro", "Retro/C64/Covers"},
+    {"AMIGA", "Amiga", "Commodore - Amiga", "puae_libretro", "Retro/AMIGA/Covers"},
+    {"MSX1", "MSX", "Microsoft - MSX", "fmsx_libretro", "Retro/MSX/Covers"},
+    {"MSX2", "MSX2", "Microsoft - MSX2", "fmsx_libretro", "Retro/MSX2/Covers"},
+    {"ZXS", "ZX Spectrum", "Sinclair - ZX Spectrum", "fuse_libretro", "Retro/ZXS/Covers"},
+    {"DOS", "DOS", "DOS", "dosbox_pure_libretro", "Retro/DOS/Covers"},
 };
 
 std::string stem(const std::string &name)
@@ -130,10 +132,14 @@ std::vector<System> scan(const Places &places, const std::atomic<bool> *cancel)
             game.title = app.name;
         }
         const bool retail = app.name.rfind("PCS", 0) == 0;
-        game.cover = firstExisting({
-            places.ux0 + "/data/RetroFlow/COVERS/Sony - PlayStation Vita/" + game.title + ".png",
-            places.ux0 + "/data/RetroFlow/COVERS/Sony - PlayStation Vita/" + app.name + ".png",
-            meta + "/icon0.png", own + "/icon0.png"});
+        // RetroFlow names these covers by title ID.
+        const std::string folder = places.ux0 + "/data/RetroFlow/COVERS/" +
+                                   (retail ? "Sony - PlayStation Vita/" : "Homebrew/");
+        game.coverFile = folder + app.name + ".png";
+        game.coverUrl = std::string(CoversBase) + (retail ? "PSVita/" : "HOMEBREW/") +
+                        app.name + ".png";
+        game.cover = firstExisting({game.coverFile, folder + game.title + ".png",
+                                    meta + "/icon0.png", own + "/icon0.png"});
         (retail ? vita : homebrew).games.push_back(game);
     }
     for (System *s : {&vita, &homebrew}) {
@@ -159,7 +165,12 @@ std::vector<System> scan(const Places &places, const std::atomic<bool> *cancel)
             Game game;
             game.path = roms + known.folder + "/" + e.name;
             game.title = e.folder ? e.name : stem(e.name);
-            game.cover = firstExisting({covers + known.folder + "/" + game.title + ".png",
+            game.coverFile = covers + known.folder + "/" + game.title + ".png";
+            if (known.online[0] != '\0') {
+                game.coverUrl = std::string(CoversBase) + known.online + "/" +
+                                urlName(game.title) + ".png";
+            }
+            game.cover = firstExisting({game.coverFile,
                                         covers + known.folder + "/" + game.title + ".jpg"});
             system.games.push_back(game);
         }
@@ -169,6 +180,22 @@ std::vector<System> scan(const Places &places, const std::atomic<bool> *cancel)
         }
     }
     return systems;
+}
+
+std::string urlName(const std::string &name)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c : name) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            out += static_cast<char>(c);
+        } else {
+            out += '%';
+            out += hex[c >> 4];
+            out += hex[c & 15];
+        }
+    }
+    return out;
 }
 
 std::string launchUri(const System &system, const Game &game)

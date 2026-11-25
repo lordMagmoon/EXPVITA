@@ -20,6 +20,11 @@ struct Game {
     std::string titleId; // Vita and homebrew
     std::string path;    // the ROM, for RetroArch
     std::string cover;   // a picture to show, "" when there is none
+    // Where RetroFlow keeps this game's cover, and where it downloads it
+    // from (jimbob4000/hexflow-covers). coverUrl is "" when there is no
+    // online cover for the system.
+    std::string coverFile;
+    std::string coverUrl;
 };
 
 struct System {
@@ -42,6 +47,14 @@ std::vector<System> scan(const Places &places, const std::atomic<bool> *cancel =
 
 // The URI that opens a game ("psgm:play?titleid=...").
 std::string launchUri(const System &system, const Game &game);
+
+// RetroFlow's online covers: jimbob4000/hexflow-covers on GitHub.
+constexpr const char *CoversBase =
+    "https://raw.githubusercontent.com/jimbob4000/hexflow-covers/main/Covers/";
+
+// Percent-encodes a file name for a URL path ("Chrono Trigger (USA)" ->
+// "Chrono%20Trigger%20%28USA%29").
+std::string urlName(const std::string &name);
 
 // The title ID of RetroArch on the Vita, which RetroArch games need.
 constexpr const char *RetroArchTitleId = "RETROVITA";

@@ -71,6 +71,9 @@ app::Config configFor(unsigned short port)
     config.port = port;
     config.fallbackPort = 0;
     config.version = EXPVITA_VERSION;
+    if (const char *ca = std::getenv("EXPVITA_CA")) {
+        config.caFile = ca;
+    }
     const std::string root = config.root;
     config.freeSpace = [root] { return platform::freeSpace(root); };
     config.totalSpace = [root] { return platform::totalSpace(root); };
