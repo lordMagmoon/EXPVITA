@@ -4,3 +4,4 @@ build-vita/
 *.self
 *.velf
 *.elf
+__pycache__/

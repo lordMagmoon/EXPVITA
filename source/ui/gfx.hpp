@@ -8,7 +8,12 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
 
+#include <pthread.h>
+
+#include <atomic>
 #include <cstdint>
+#include <deque>
+#include <mutex>
 #include <map>
 #include <unordered_map>
 #include <string>
@@ -82,6 +87,19 @@ public:
 
     void qr(const std::string &textToEncode, float x, float y, float size);
 
+    // A wallpaper from any image file (PNG, JPG or BMP), cut to fill the
+    // screen. False, with error set, when it cannot be used.
+    bool setWallpaper(const std::string &path, std::string &error);
+    void clearWallpaper();
+    bool hasWallpaper() const { return wallpaper_ != nullptr; }
+
+    // A picture from any file, made small (at most size x size) on a thread
+    // of its own: nullptr until it is ready, so lists never wait for the
+    // memory card. Drawn with drawPicture.
+    SDL_Texture *picture(const std::string &path, int size, int &w, int &h);
+    void drawPicture(SDL_Texture *texture, float x, float y, float w, float h,
+                     uint8_t alpha = 255);
+
     SDL_Renderer *renderer() const { return renderer_; }
     // The renderer SDL is using ("VITA gxm" is the Vita's own GPU path).
     std::string rendererName() const;
@@ -109,6 +127,10 @@ private:
     const Glyph &glyph(Font font, uint32_t codepoint, Atlas *&atlas);
     Atlas &atlasFor(Font font);
     Picture *picture(const std::string &path);
+    void startLoader();
+    void stopLoader();
+    static void *loaderLoop(void *self);
+    void takeLoaded();
     SDL_Texture *makeDisc(int size);
     SDL_Texture *ring(int radius, int thickness);
     SDL_Texture *makeBackground();
@@ -122,6 +144,26 @@ private:
     std::vector<int> indices_;
     std::map<std::string, Picture> pictures_;
     std::map<int, SDL_Texture *> rings_;
+    SDL_Texture *wallpaper_ = nullptr;
+
+    struct Loaded {
+        std::string key;
+        std::vector<uint8_t> pixels; // RGBA
+        int w = 0, h = 0;
+    };
+    struct Thumb {
+        SDL_Texture *texture = nullptr;
+        int w = 0, h = 0;
+        unsigned lastUsed = 0;
+        bool pending = false;
+    };
+    std::map<std::string, Thumb> thumbs_;
+    std::mutex loadMutex_;
+    std::deque<std::pair<std::string, int>> loadQueue_;
+    std::vector<Loaded> loaded_;
+    pthread_t loader_{};
+    bool loaderRunning_ = false;
+    std::atomic<bool> loaderStop_{false};
     // Measuring text is slow on the Vita: widths, cut lines and wrapped
     // paragraphs are worked out once and kept.
     std::unordered_map<std::string, int> widths_;

@@ -90,4 +90,12 @@ int uninstallApp(const std::string &titleId, std::string &error);
 // Whether an app with this title ID is installed.
 bool appInstalled(const std::string &titleId);
 
+// Opens another app ("psgm:play?titleid=...&param=..."). EXP VITA should
+// close right after, as the system then switches to it. False with error set
+// when the system refused.
+bool launchUri(const std::string &uri, std::string &error);
+
+// "ur0:" on the Vita, root/ur0 on a PC: where LiveArea keeps app icons.
+std::string systemRoot();
+
 } // namespace platform

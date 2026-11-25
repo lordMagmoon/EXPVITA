@@ -1,8 +1,10 @@
 #include "app.hpp"
 
 #include "archives.hpp"
+#include "autoboot.hpp"
 #include "file_ops.hpp"
 #include "fs_util.hpp"
+#include "library.hpp"
 #include "organize.hpp"
 #include "platform.hpp"
 #include "text.hpp"
@@ -117,6 +119,12 @@ std::string stemOf(const std::string &name)
 }
 
 bool isVpk(const std::string &name) { return extOf(name) == "vpk"; }
+
+bool isPicture(const std::string &name)
+{
+    const std::string ext = extOf(name);
+    return ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "bmp";
+}
 
 std::string upper(std::string value)
 {
@@ -366,6 +374,7 @@ struct Settings {
     bool showHidden = false;
     int sort = 0; // fs::SortOrder
     bool warnInstall = true;
+    std::string wallpaper; // a copy kept in the data folder, "" for none
 
     std::string file() const { return platform::dataFolder() + "/settings.ini"; }
 
@@ -387,6 +396,7 @@ struct Settings {
             if (key == "hidden") showHidden = value == "1";
             if (key == "sort") sort = std::max(0, std::min(3, std::atoi(value.c_str())));
             if (key == "warn_install") warnInstall = value != "0";
+            if (key == "wallpaper") wallpaper = value;
         }
     }
     void save() const
@@ -395,7 +405,8 @@ struct Settings {
         fs::writeFile(file(), "language=" + language + "\nhidden=" +
                                   (showHidden ? "1" : "0") + "\nsort=" +
                                   std::to_string(sort) + "\nwarn_install=" +
-                                  (warnInstall ? "1" : "0") + "\n");
+                                  (warnInstall ? "1" : "0") + "\nwallpaper=" + wallpaper +
+                                  "\n");
     }
     void applyLanguage() const
     {
@@ -435,7 +446,7 @@ struct Toast {
     double until = 0;
 };
 
-enum class Screen { Home, Files, Downloads, Receive, Install, Organize, Settings, About };
+enum class Screen { Home, Games, Files, Downloads, Receive, Install, Organize, Settings, About };
 
 struct Tile {
     Screen screen;
@@ -445,6 +456,9 @@ struct Tile {
 };
 
 const Tile Tiles[] = {
+    {Screen::Games, "gamepad-2", "Games", "Jogos",
+     "Your Vita games and the RetroArch systems from RetroFlow's folders, with covers.",
+     "Seus jogos de Vita e os sistemas do RetroArch nas pastas do RetroFlow, com capas."},
     {Screen::Files, "folder-open", "Files", "Arquivos",
      "Browse every partition: copy, move, rename, delete, extract archives and install VPKs.",
      "Navegue por todas as partições: copie, mova, renomeie, apague, extraia arquivos e instale VPKs."},
@@ -461,8 +475,8 @@ const Tile Tiles[] = {
      "Loose files, empty folders, and ports missing their data.",
      "Arquivos soltos, pastas vazias e ports sem seus dados."},
     {Screen::Settings, "settings", "Settings", "Ajustes",
-     "Language, hidden files, sorting and install warnings.",
-     "Idioma, arquivos ocultos, ordenação e avisos de instalação."},
+     "Language, wallpaper, opening when the Vita starts, and more.",
+     "Idioma, papel de parede, abrir ao ligar o Vita e mais."},
     {Screen::About, "info", "About", "Sobre",
      "Version, credits and licenses.", "Versão, créditos e licenças."},
 };
@@ -555,6 +569,22 @@ struct App::State {
 
     // Settings
     int settingsFocus = 0;
+    autoboot::Status bootStatus;
+
+    // Games: the library is read on a thread of its own.
+    std::vector<library::System> systems;
+    bool libraryScanned = false;
+    bool libraryScanning = false;
+    std::mutex libraryMutex;
+    std::vector<library::System> libraryResult;
+    bool libraryReady = false;
+    pthread_t libraryThread{};
+    bool libraryThreadStarted = false;
+    std::atomic<bool> libraryStop{false};
+    int systemFocus = 0;
+    int gameFocus = 0;
+    float gameScroll = 0;
+    float systemScroll = 0;
 
     // Cached for the top bar and the home screen.
     std::string ip;
@@ -565,10 +595,23 @@ struct App::State {
     {
         settings.load();
         settings.applyLanguage();
+        if (!settings.wallpaper.empty()) {
+            std::string error;
+            if (!g.setWallpaper(settings.wallpaper, error)) {
+                settings.wallpaper.clear();
+            }
+        }
         startInspector();
     }
 
-    ~State() { stopInspector(); }
+    ~State()
+    {
+        stopInspector();
+        libraryStop = true;
+        if (libraryThreadStarted) {
+            pthread_join(libraryThread, nullptr);
+        }
+    }
 
     // ------------------------------------------------------------ actions
 
@@ -659,6 +702,12 @@ struct App::State {
             findVpks();
         } else if (next == Screen::Downloads) {
             downloadFocus = 0;
+        } else if (next == Screen::Games) {
+            if (!libraryScanned) {
+                scanLibrary();
+            }
+        } else if (next == Screen::Settings) {
+            bootStatus = autoboot::status(platform::mainRoot(), platform::systemRoot());
         }
     }
 
@@ -1089,6 +1138,10 @@ struct App::State {
         if (hasItem && !folder && isVpk(path)) {
             items.push_back({L("Install", "Instalar"), "package", !system,
                              [this, path] { installVpk(path); }});
+        }
+        if (hasItem && !folder && isPicture(path)) {
+            items.push_back({L("Use as wallpaper", "Usar como papel de parede"), "image", true,
+                             [this, path] { useWallpaper(path); }});
         }
         if (hasItem && !folder && isArchive(path)) {
             items.push_back({L("Extract here", "Extrair aqui"), "file-archive", !system,
@@ -1720,6 +1773,34 @@ struct App::State {
     void drawHomeCard(Screen which, float x, float y, float w, float h)
     {
         switch (which) {
+        case Screen::Games: {
+            takeLibrary();
+            if (!libraryScanned && !libraryScanning) {
+                scanLibrary();
+            }
+            if (libraryScanning && systems.empty()) {
+                g.text(L("Looking for games…", "Procurando jogos…"), x, y, Body, pal::Muted);
+                break;
+            }
+            int total = 0;
+            for (const library::System &sys : systems) total += static_cast<int>(sys.games.size());
+            g.text(std::to_string(total), x, y - 6, Title, pal::Text);
+            g.text(total == 1 ? L("game", "jogo") : L("games", "jogos"),
+                   x + g.textWidth(std::to_string(total), Title) + 10, y + 10, Body, pal::Muted);
+            float ry = y + 52;
+            for (size_t i = 0; i < systems.size() && i < 4; ++i) {
+                g.text(systems[i].label, x, ry, Body, pal::Muted, Align::Left,
+                       static_cast<int>(w - 60));
+                g.text(std::to_string(systems[i].games.size()), x + w, ry, BodyStrong, pal::Text,
+                       Align::Right);
+                ry += 32;
+            }
+            if (systems.size() > 4) {
+                g.text("+" + std::to_string(systems.size() - 4) + L(" systems", " sistemas"), x,
+                       ry, Small, pal::Faint);
+            }
+            break;
+        }
         case Screen::Files: {
             if (parts.empty()) {
                 parts = platform::partitions();
@@ -2293,6 +2374,328 @@ struct App::State {
         drawHints({{backButton(), L("Back", "Voltar")}});
     }
 
+    // ------------------------------------------------------------ wallpaper and autoboot
+
+    void useWallpaper(const std::string &path)
+    {
+        std::string data;
+        if (!fs::readFile(path, data)) {
+            tell(L("Wallpaper", "Papel de parede"),
+                 L("The picture could not be read.", "Não deu para ler a imagem."), false);
+            return;
+        }
+        // A copy of its own, so the wallpaper stays when the picture is moved.
+        const std::string kept = platform::dataFolder() + "/wallpaper." + extOf(path);
+        fs::makeDirectories(platform::dataFolder());
+        if (!settings.wallpaper.empty() && settings.wallpaper != kept) {
+            fs::removeFile(settings.wallpaper);
+        }
+        std::string error;
+        if (!fs::writeFile(kept, data) || !g.setWallpaper(kept, error)) {
+            fs::removeFile(kept);
+            tell(L("Wallpaper", "Papel de parede"),
+                 L("This picture cannot be used. PNG, JPG or BMP, up to 4096 x 4096.",
+                   "Esta imagem não pode ser usada. PNG, JPG ou BMP, até 4096 x 4096."),
+                 false);
+            return;
+        }
+        settings.wallpaper = kept;
+        settings.save();
+        say(L("Wallpaper set.", "Papel de parede definido."));
+    }
+
+    void toggleAutoboot()
+    {
+        const std::string ux0 = platform::mainRoot();
+        const std::string previous = platform::dataFolder() + "/autoboot_previous.txt";
+        bootStatus = autoboot::status(ux0, platform::systemRoot());
+        if (!bootStatus.pluginInstalled) {
+            tell(L("AutoBoot is needed", "É preciso o AutoBoot"),
+                 L("Install the AutoBoot plugin once: open AutoPlugin 2, go to Extras and "
+                   "choose AutoBoot, then restart the Vita. After that, turn this on here.",
+                   "Instale o plugin AutoBoot uma vez: abra o AutoPlugin 2, vá em Extras e "
+                   "escolha AutoBoot, depois reinicie o Vita. Feito isso, ligue aqui."),
+                 false);
+            return;
+        }
+        std::string error;
+        bool ok;
+        if (bootStatus.bootsTitleId == "EXPV00001") {
+            ok = autoboot::disable(ux0, previous, error);
+        } else {
+            fs::makeDirectories(platform::dataFolder());
+            ok = autoboot::enable(ux0, "EXPV00001", previous, error);
+        }
+        bootStatus = autoboot::status(ux0, platform::systemRoot());
+        if (!ok) {
+            tell(L("Open when the Vita starts", "Abrir ao ligar o Vita"),
+                 L("ux0:data/AutoBoot/boot.cfg could not be written.",
+                   "Não deu para gravar ux0:data/AutoBoot/boot.cfg."),
+                 false);
+        } else if (bootStatus.bootsTitleId == "EXPV00001") {
+            say(L("EXP VITA opens when the Vita starts.", "O EXP VITA abre ao ligar o Vita."));
+        } else {
+            say(L("Back to how it was before.", "Voltou ao que era antes."));
+        }
+    }
+
+    // ------------------------------------------------------------ games
+
+    static void *libraryLoop(void *self)
+    {
+        State &state = *static_cast<State *>(self);
+        std::vector<library::System> list;
+        try {
+            list = library::scan({platform::mainRoot(), platform::systemRoot(), "EXPV00001"},
+                                 &state.libraryStop);
+        } catch (...) {
+        }
+        std::lock_guard<std::mutex> lock(state.libraryMutex);
+        state.libraryResult.swap(list);
+        state.libraryReady = true;
+        return nullptr;
+    }
+
+    void scanLibrary()
+    {
+        if (libraryScanning) {
+            return;
+        }
+        if (libraryThreadStarted) {
+            pthread_join(libraryThread, nullptr);
+            libraryThreadStarted = false;
+        }
+        libraryScanning = true;
+        libraryReady = false;
+        pthread_attr_t attributes;
+        pthread_attr_init(&attributes);
+        pthread_attr_setstacksize(&attributes, 512 * 1024);
+        libraryThreadStarted =
+            pthread_create(&libraryThread, &attributes, libraryLoop, this) == 0;
+        pthread_attr_destroy(&attributes);
+        if (!libraryThreadStarted) {
+            libraryScanning = false;
+        }
+    }
+
+    void takeLibrary()
+    {
+        if (!libraryScanning) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(libraryMutex);
+        if (!libraryReady) {
+            return;
+        }
+        const std::string keep = systemFocus < static_cast<int>(systems.size())
+                                     ? systems[systemFocus].id
+                                     : "";
+        systems.swap(libraryResult);
+        libraryResult.clear();
+        libraryScanning = false;
+        libraryScanned = true;
+        systemFocus = 0;
+        for (size_t i = 0; i < systems.size(); ++i) {
+            if (systems[i].id == keep) systemFocus = static_cast<int>(i);
+        }
+        gameFocus = std::min(gameFocus, gameCount() - 1);
+        if (gameFocus < 0) gameFocus = 0;
+    }
+
+    int gameCount() const
+    {
+        return systemFocus < static_cast<int>(systems.size())
+                   ? static_cast<int>(systems[systemFocus].games.size())
+                   : 0;
+    }
+
+    static constexpr int GameColumns = 5;
+
+    void launchGame(const library::System &system, const library::Game &game)
+    {
+        if (system.kind == library::Kind::RetroArch &&
+            !platform::appInstalled(library::RetroArchTitleId)) {
+            tell(L("RetroArch is not installed", "O RetroArch não está instalado"),
+                 L("Games of this system open in RetroArch (RETROVITA). Install it and "
+                   "try again.",
+                   "Os jogos deste sistema abrem no RetroArch (RETROVITA). Instale e "
+                   "tente de novo."),
+                 false);
+            return;
+        }
+        std::string error;
+        if (!platform::launchUri(library::launchUri(system, game), error)) {
+            tell(game.title, L("It could not be opened. ", "Não deu para abrir. ") + error, false);
+            return;
+        }
+        // The game takes over: EXP VITA steps aside, as RetroFlow does.
+        quit = true;
+    }
+
+    void gamesInput()
+    {
+        takeLibrary();
+        if (pressed(backButton())) {
+            screen = Screen::Home;
+            return;
+        }
+        const int systemsCount = static_cast<int>(systems.size());
+        if (systemsCount > 0) {
+            int nextSystem = systemFocus;
+            if (pressed(Button::L)) nextSystem = (systemFocus + systemsCount - 1) % systemsCount;
+            if (pressed(Button::R)) nextSystem = (systemFocus + 1) % systemsCount;
+            if (nextSystem != systemFocus) {
+                systemFocus = nextSystem;
+                gameFocus = 0;
+                gameScroll = 0;
+            }
+        }
+        const int count = gameCount();
+        if (count > 0) {
+            if (repeated(Button::Left) && gameFocus % GameColumns > 0) --gameFocus;
+            if (repeated(Button::Right) && gameFocus % GameColumns < GameColumns - 1 &&
+                gameFocus < count - 1)
+                ++gameFocus;
+            if (repeated(Button::Up) && gameFocus >= GameColumns) gameFocus -= GameColumns;
+            if (repeated(Button::Down) && gameFocus / GameColumns < (count - 1) / GameColumns)
+                gameFocus = std::min(count - 1, gameFocus + GameColumns);
+        }
+        if (count > 0 && pressed(confirmButton())) {
+            launchGame(systems[systemFocus], systems[systemFocus].games[gameFocus]);
+            return;
+        }
+        if (pressed(Button::Triangle)) {
+            std::vector<MenuItem> items;
+            if (count > 0) {
+                const library::System system = systems[systemFocus];
+                const library::Game game = system.games[gameFocus];
+                items.push_back({L("Play", "Jogar"), "play", true,
+                                 [this, system, game] { launchGame(system, game); }});
+                if (!game.path.empty()) {
+                    items.push_back({L("Show in Files", "Mostrar em Arquivos"), "folder-open",
+                                     true, [this, game] {
+                                         screen = Screen::Files;
+                                         parts = platform::partitions();
+                                         cwd = parentOf(game.path);
+                                         reload(baseName(game.path));
+                                         fileScroll = fileFocus * RowHeight;
+                                     }});
+                }
+            }
+            items.push_back({L("Search again", "Procurar de novo"), "refresh-cw", true,
+                             [this] { scanLibrary(); }});
+            openMenu(count > 0 ? systems[systemFocus].games[gameFocus].title
+                               : L("Games", "Jogos"),
+                     items);
+        }
+    }
+
+    void drawGames()
+    {
+        takeLibrary();
+        if (systems.empty()) {
+            drawTopBar(L("Games", "Jogos"));
+            if (libraryScanning || !libraryScanned) {
+                g.text(L("Looking for games…", "Procurando jogos…"), 44, 120, Body, pal::Muted);
+            } else {
+                g.icon("gamepad-2", 44, 120, 48, pal::Faint);
+                g.paragraph(L("No games found. Put ROMs in ux0:data/RetroFlow/ROMS/<system> "
+                              "(the same folders RetroFlow uses) and press △ to look again.",
+                              "Nenhum jogo encontrado. Coloque ROMs em "
+                              "ux0:data/RetroFlow/ROMS/<sistema> (as mesmas pastas do "
+                              "RetroFlow) e aperte △ para procurar de novo."),
+                            110, 124, Body, pal::Muted, 760, 4);
+            }
+            drawHints({{Button::Triangle, L("Options", "Opções")},
+                       {backButton(), L("Back", "Voltar")}});
+            return;
+        }
+
+        {
+            const size_t n = systems[systemFocus].games.size();
+            drawTopBar(std::string(L("Games", "Jogos")) + "  ·  " + std::to_string(n) +
+                       (n == 1 ? L(" game", " jogo") : L(" games", " jogos")));
+        }
+        // The systems, as a row of pills: L and R move between them.
+        float pillsWidth = 0;
+        std::vector<float> widths;
+        for (const library::System &system : systems) {
+            widths.push_back(g.textWidth(system.label, BodyStrong) + 36);
+            pillsWidth += widths.back() + 10;
+        }
+        float focusX = 0;
+        for (int i = 0; i < systemFocus; ++i) focusX += widths[i] + 10;
+        const float railW = 840;
+        const float wanted = std::max(0.0f, std::min(focusX + widths[systemFocus] / 2 - railW / 2,
+                                                     pillsWidth - railW));
+        systemScroll = approach(systemScroll, wanted, dt);
+        SDL_Rect clip{60, 60, static_cast<int>(railW), 50};
+        SDL_RenderSetClipRect(g.renderer(), &clip);
+        float px = 60 - systemScroll;
+        for (size_t i = 0; i < systems.size(); ++i) {
+            const bool focused = static_cast<int>(i) == systemFocus;
+            g.round(px, 66, widths[i], 38, 19,
+                    focused ? rgb(255, 255, 255) : rgb(255, 255, 255, 26));
+            g.text(systems[i].label, px + widths[i] / 2, 74, BodyStrong,
+                   focused ? rgb(10, 20, 40) : pal::Muted, Align::Center);
+            px += widths[i] + 10;
+        }
+        SDL_RenderSetClipRect(g.renderer(), nullptr);
+        drawGlyph(Button::L, 26, 74);
+        drawGlyph(Button::R, 912, 74);
+
+        // The covers.
+        const library::System &system = systems[systemFocus];
+        const int count = static_cast<int>(system.games.size());
+        const float top = 122, bottom = 500, tile = 140, gapX = 34, rowH = 184;
+        const float left = (960 - (GameColumns * tile + (GameColumns - 1) * gapX)) / 2;
+        const int focusRow = gameFocus / GameColumns;
+        const float wantedScroll =
+            std::max(0.0f, std::min(focusRow * rowH - (bottom - top - rowH) / 2,
+                                    ((count - 1) / GameColumns + 1) * rowH - (bottom - top)));
+        gameScroll = approach(gameScroll, std::max(0.0f, wantedScroll), dt);
+        SDL_Rect area{0, static_cast<int>(top) - 10, 960, static_cast<int>(bottom - top) + 20};
+        SDL_RenderSetClipRect(g.renderer(), &area);
+        const int firstRow = std::max(0, static_cast<int>(gameScroll / rowH) - 1);
+        const int lastRow = firstRow + static_cast<int>((bottom - top) / rowH) + 3;
+        for (int i = firstRow * GameColumns; i < std::min(count, lastRow * GameColumns); ++i) {
+            const library::Game &game = system.games[i];
+            const float x = left + (i % GameColumns) * (tile + gapX);
+            const float y = top + 6 + (i / GameColumns) * rowH - gameScroll;
+            const bool focused = i == gameFocus;
+            if (focused) {
+                g.glow(x, y, tile, tile, 16, pal::Accent, 14);
+            }
+            g.round(x, y, tile, tile, 16, rgb(255, 255, 255, focused ? 40 : 18));
+            int w = 0, h = 0;
+            SDL_Texture *cover =
+                game.cover.empty() ? nullptr : g.picture(game.cover, 192, w, h);
+            if (cover != nullptr && w > 0 && h > 0) {
+                const float inner = tile - 12;
+                const float scale = std::min(inner / w, inner / h);
+                g.drawPicture(cover, x + (tile - w * scale) / 2, y + (tile - h * scale) / 2,
+                              w * scale, h * scale);
+            } else {
+                g.icon(system.kind == library::Kind::RetroArch ? "gamepad-2" : "joystick",
+                       x + tile / 2 - 30, y + tile / 2 - 30, 60, pal::Faint);
+                if (game.cover.empty()) {
+                    g.paragraph(game.title, x + 12, y + tile - 46, Tiny, pal::Muted,
+                                static_cast<int>(tile - 24), 2);
+                }
+            }
+            if (focused) {
+                g.outline(x, y, tile, tile, 16, 3, rgb(255, 255, 255, 240));
+            }
+            g.text(game.title, x + tile / 2, y + tile + 10, focused ? BodyStrong : Small,
+                   focused ? pal::Text : pal::Muted, Align::Center, static_cast<int>(tile + gapX));
+        }
+        SDL_RenderSetClipRect(g.renderer(), nullptr);
+
+        drawHints({{confirmButton(), L("Play", "Jogar")},
+                   {Button::Triangle, L("Options", "Opções")},
+                   {backButton(), L("Back", "Voltar")}});
+    }
+
     // ------------------------------------------------------------ install screen
 
     void installInput()
@@ -2524,7 +2927,7 @@ struct App::State {
 
     void settingsInput()
     {
-        const int count = 4;
+        const int count = 6;
         if (repeated(Button::Up) && settingsFocus > 0) --settingsFocus;
         if (repeated(Button::Down) && settingsFocus < count - 1) ++settingsFocus;
         if (pressed(backButton())) screen = Screen::Home;
@@ -2547,6 +2950,29 @@ struct App::State {
             settings.sort = (settings.sort + step + 4) % 4;
         } else if (settingsFocus == 3) {
             settings.warnInstall = !settings.warnInstall;
+        } else if (settingsFocus == 4) {
+            if (settings.wallpaper.empty()) {
+                tell(L("Wallpaper", "Papel de parede"),
+                     L("Pick a picture (PNG, JPG or BMP) in Files, press \u25b3 and choose "
+                       "\"Use as wallpaper\".",
+                       "Escolha uma imagem (PNG, JPG ou BMP) em Arquivos, aperte \u25b3 e "
+                       "escolha \"Usar como papel de parede\"."),
+                     true);
+            } else {
+                ask(L("Remove the wallpaper?", "Tirar o papel de parede?"),
+                    L("The usual blue background comes back.", "O fundo azul de sempre volta."),
+                    {L("Remove", "Tirar"), L("Cancel", "Cancelar")}, [this](int choice) {
+                        if (choice != 0) return;
+                        g.clearWallpaper();
+                        fs::removeFile(settings.wallpaper);
+                        settings.wallpaper.clear();
+                        settings.save();
+                    });
+            }
+            return;
+        } else if (settingsFocus == 5) {
+            toggleAutoboot();
+            return;
         }
         settings.save();
     }
@@ -2575,20 +3001,30 @@ struct App::State {
                "Avisar antes de instalar apps com acesso estendido"),
              settings.warnInstall ? L("On", "Ligado") : L("Off", "Desligado"),
              L("The same warning VitaShell shows.", "O mesmo aviso que o VitaShell mostra.")},
+            {L("Wallpaper", "Papel de parede"),
+             settings.wallpaper.empty() ? L("None", "Nenhum") : L("Your picture", "Sua imagem"),
+             L("In Files, \u25b3 on a picture \u2192 Use as wallpaper.",
+               "Em Arquivos, \u25b3 numa imagem \u2192 Usar como papel de parede.")},
+            {L("Open when the Vita starts", "Abrir ao ligar o Vita"),
+             !bootStatus.pluginInstalled ? L("Needs AutoBoot", "Requer AutoBoot")
+             : bootStatus.bootsTitleId == "EXPV00001" ? L("On", "Ligado")
+                                                      : L("Off", "Desligado"),
+             L("Through the AutoBoot plugin, like a launcher.",
+               "Pelo plugin AutoBoot, como um launcher.")},
         };
-        float y = 80;
-        for (int i = 0; i < 4; ++i) {
-            const float h = 74;
+        float y = 72;
+        for (int i = 0; i < 6; ++i) {
+            const float h = 62;
             if (i == settingsFocus) {
                 focusBox(28, y, 904, h, 16);
             } else {
                 g.round(28, y, 904, h, 16, pal::Card);
             }
-            g.text(rows[i].label, 52, y + 14, BodyStrong, pal::Text, Align::Left, 560);
-            g.text(rows[i].about, 52, y + 42, Small, pal::Muted, Align::Left, 560);
-            g.text(rows[i].value, 900, y + 26, BodyStrong, i == settingsFocus ? pal::Text : pal::Accent,
+            g.text(rows[i].label, 52, y + 9, BodyStrong, pal::Text, Align::Left, 600);
+            g.text(rows[i].about, 52, y + 36, Small, pal::Muted, Align::Left, 600);
+            g.text(rows[i].value, 900, y + 19, BodyStrong, i == settingsFocus ? pal::Text : pal::Accent,
                    Align::Right);
-            y += h + 12;
+            y += h + 8;
         }
         drawHints({{confirmButton(), L("Change", "Mudar")}, {backButton(), L("Back", "Voltar")}});
     }
@@ -2838,6 +3274,7 @@ struct App::State {
         if (!overlayInput()) {
             switch (screen) {
             case Screen::Home: homeInput(); break;
+            case Screen::Games: gamesInput(); break;
             case Screen::Files: filesInput(); break;
             case Screen::Downloads: downloadsInput(); break;
             case Screen::Receive:
@@ -2855,6 +3292,7 @@ struct App::State {
         g.background();
         switch (screen) {
         case Screen::Home: drawHome(); break;
+        case Screen::Games: drawGames(); break;
         case Screen::Files: drawFiles(); break;
         case Screen::Downloads: drawDownloads(); break;
         case Screen::Receive: drawReceive(); break;
@@ -2890,7 +3328,7 @@ void App::openScreen(const std::string &name)
         Screen screen;
     } screens[] = {{"home", Screen::Home},         {"files", Screen::Files},
                    {"downloads", Screen::Downloads}, {"receive", Screen::Receive},
-                   {"install", Screen::Install},   {"organize", Screen::Organize},
+                   {"install", Screen::Install},   {"games", Screen::Games},   {"organize", Screen::Organize},
                    {"settings", Screen::Settings}, {"about", Screen::About}};
     for (const auto &s : screens) {
         if (name == s.name) {

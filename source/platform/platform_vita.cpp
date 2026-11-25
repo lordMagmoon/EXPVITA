@@ -439,6 +439,20 @@ int uninstallApp(const std::string &titleId, std::string &error)
     return code < 0 ? code : 0;
 }
 
+bool launchUri(const std::string &uri, std::string &error)
+{
+    // The same call and flags lpp-vita's System.executeUri makes, which is
+    // how RetroFlow opens RetroArch and the games.
+    const int code = sceAppMgrLaunchAppByUri(0xFFFFF, uri.c_str());
+    if (code < 0) {
+        error = "The system did not open it (" + hexCode(code) + ").";
+        return false;
+    }
+    return true;
+}
+
+std::string systemRoot() { return "ur0:"; }
+
 bool appInstalled(const std::string &titleId)
 {
     SceIoStat stat;

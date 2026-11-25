@@ -10,12 +10,17 @@
 
 | Tela | O que faz |
 |---|---|
+| **Jogos** | Launcher: seus jogos de Vita e homebrews instalados, e os sistemas do **RetroArch** com ROMs nas pastas do RetroFlow (`ux0:data/RetroFlow/ROMS/<sistema>`), com as capas de `ux0:data/RetroFlow/COVERS/<sistema>`. L/R troca de sistema, ✕ abre o jogo (pelo RetroArch, igual ao RetroFlow). |
 | **Arquivos** | Navega por todas as partições (ux0, ur0, uma0, imc0…). Copiar, recortar, colar, renomear, apagar, nova pasta, marcar vários (□), propriedades, extrair ZIP/7z/RAR e instalar VPK. Partições do sistema (vs0, os0…) ficam só leitura. |
 | **Receber** | Mostra o endereço (só o IP, quando o Vita aceita a porta 80) e um QR code. No navegador do PC ou celular: arraste arquivos para a página, navegue no cartão, baixe, mova, apague, edite texto, e mande instalar VPKs. |
 | **Downloads** | Digite um link no teclado do Vita (□) ou cole na página. Fila, download em até 4 conexões com retomada e **histórico** salvo. |
 | **Instalar VPK** | Lista os VPKs em `ux0:`, `ux0:/vpk` e `ux0:/download` (e nas outras partições), com nome, Title ID e versão. Instala pelo mesmo método do VitaShell e avisa antes de apps com acesso estendido. |
 | **Auto Organizar** | Encontra arquivos soltos na raiz do `ux0:` (e sugere a pasta certa), pastas vazias fora das pastas do sistema, e **ports sem os dados**: lê o `eboot.bin` de cada app instalado, descobre que pasta `ux0:data/...` ele usa e avisa se ela falta ou está vazia. Nada muda sem você confirmar. |
-| **Ajustes** | Idioma (automático, português, inglês), arquivos ocultos, ordenação, aviso de instalação. |
+| **Ajustes** | Idioma, arquivos ocultos, ordenação, aviso de instalação, **papel de parede** (em Arquivos, △ numa imagem PNG/JPG/BMP → Usar como papel de parede) e **Abrir ao ligar o Vita**. |
+
+### Abrir ao ligar o Vita (launcher)
+
+Usa o plugin **AutoBoot** (Rinnegatamante). Instale uma vez pelo **AutoPlugin 2 → Extras → AutoBoot** e reinicie. Depois, em Ajustes → Abrir ao ligar o Vita, o EXP VITA grava só o `ux0:data/AutoBoot/boot.cfg` (o `config.txt` do taiHEN nunca é alterado). Desligar devolve o app que estava antes.
 
 Interface no estilo PS4/PS5, em português ou inglês conforme o idioma do Vita.
 
@@ -73,6 +78,7 @@ tests/core_test.sh && tests/smoke.sh                   # testes
 
 ## Próximas fases
 
+- [ ] PSP e PS1 pelo Adrenaline (bolha do RetroFlow)
 - [ ] Visualizadores: imagem, texto, hexadecimal
 - [ ] Compactar em ZIP, FTP, atualizar LiveArea, busca
 - [ ] Montar USB e descriptografar PFS (plugins de kernel do VitaShell)

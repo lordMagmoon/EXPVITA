@@ -3,7 +3,10 @@
 //
 //   tests/core_test.sh   (gera os VPKs de teste e roda este programa)
 
+#include "autoboot.hpp"
+#include "file_ops.hpp"
 #include "fs_util.hpp"
+#include "library.hpp"
 #include "organize.hpp"
 #include "platform.hpp"
 #include "sha1.hpp"
@@ -158,6 +161,64 @@ int main(int argc, char **argv)
                      f.path.find("/data/gtasa/") != std::string::npos;
         }
         check(!inner, "subpasta vazia dentro de ux0:data/<app> não é oferecida para apagar");
+    }
+
+    // Biblioteca de jogos: um jogo oficial (nome e ícone em ur0:appmeta),
+    // um homebrew e uma ROM de SNES nas pastas do RetroFlow, com capa.
+    {
+        const std::string ur0 = platform::systemRoot();
+        fs::makeDirectories(ux0 + "/app/PCSE00001");
+        fs::makeDirectories(ur0 + "/appmeta/PCSE00001");
+        std::string sfoData;
+        fs::readFile(ux0 + "/app/PORT00001/sce_sys/param.sfo", sfoData);
+        fs::writeFile(ur0 + "/appmeta/PCSE00001/param.sfo", sfoData);
+        fs::writeFile(ur0 + "/appmeta/PCSE00001/icon0.png", "png");
+        const std::string snes = ux0 + "/data/RetroFlow/ROMS/Nintendo - Super Nintendo Entertainment System";
+        fs::makeDirectories(snes);
+        fs::writeFile(snes + "/Chrono Trigger.sfc", "rom");
+        fs::writeFile(snes + "/readme.txt", "não é jogo");
+        const std::string cover = ux0 + "/data/RetroFlow/COVERS/Nintendo - Super Nintendo Entertainment System";
+        fs::makeDirectories(cover);
+        fs::writeFile(cover + "/Chrono Trigger.png", "png");
+
+        const auto systems = library::scan({ux0, ur0, "EXPV00001"});
+        std::string order;
+        for (const auto &sys : systems) order += sys.id + " ";
+        check(order == "PSVITA HOMEBREW SNES ", "sistemas encontrados: " + order);
+        if (systems.size() == 3) {
+            check(systems[0].games.size() == 1 && systems[0].games[0].title == "Port de Teste" &&
+                      systems[0].games[0].cover == ur0 + "/appmeta/PCSE00001/icon0.png",
+                  "jogo oficial: nome e ícone vêm de ur0:appmeta");
+            check(systems[2].games.size() == 1 && systems[2].games[0].title == "Chrono Trigger" &&
+                      systems[2].games[0].cover == cover + "/Chrono Trigger.png",
+                  "ROM de SNES com capa; o readme.txt é ignorado");
+            check(library::launchUri(systems[2], systems[2].games[0]) ==
+                      "psgm:play?titleid=RETROVITA&param=app0:/snes9x2005_libretro.self&param2=" +
+                          snes + "/Chrono Trigger.sfc",
+                  "URI do RetroArch igual à do RetroFlow");
+            check(library::launchUri(systems[0], systems[0].games[0]) ==
+                      "psgm:play?titleid=PCSE00001",
+                  "URI de jogo do Vita");
+        }
+
+        // AutoBoot: só o boot.cfg muda; o config.txt é só lido.
+        check(!autoboot::status(ux0, ur0).pluginInstalled, "sem AutoBoot no config.txt: avisa");
+        fs::makeDirectories(ur0 + "/tai");
+        fs::writeFile(ur0 + "/tai/config.txt", "*KERNEL\nur0:tai/henkaku.skprx\n*main\nur0:tai/AutoBoot.suprx\n");
+        fs::makeDirectories(ux0 + "/data/AutoBoot");
+        fs::writeFile(ux0 + "/data/AutoBoot/boot.cfg", "RETROFLOW");
+        std::string error;
+        const std::string previous = ux0 + "/data/EXPVITA/autoboot_previous.txt";
+        check(autoboot::status(ux0, ur0).pluginInstalled, "AutoBoot detectado no config.txt");
+        check(autoboot::enable(ux0, "EXPV00001", previous, error) &&
+                  autoboot::status(ux0, ur0).bootsTitleId == "EXPV00001",
+              "ativar: boot.cfg passa a abrir o EXP VITA");
+        check(autoboot::disable(ux0, previous, error) &&
+                  autoboot::status(ux0, ur0).bootsTitleId == "RETROFLOW",
+              "desativar: volta o app que estava antes (RetroFlow)");
+        std::string config;
+        fs::readFile(ur0 + "/tai/config.txt", config);
+        check(config.find("AutoBoot.suprx") != std::string::npos, "config.txt intacto");
     }
 
     // Um eboot.bin de port grande: lido em pedaços, sem caber na memória, e

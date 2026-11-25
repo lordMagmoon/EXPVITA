@@ -9,6 +9,7 @@
 
 #include <sys/statvfs.h>
 
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 
@@ -210,6 +211,20 @@ int uninstallApp(const std::string &titleId, std::string &error)
     }
     return 0;
 }
+
+bool launchUri(const std::string &uri, std::string &)
+{
+    // On a PC: say what the Vita would have been asked to open.
+    std::printf("abrir: %s\n", uri.c_str());
+    std::fflush(stdout);
+    const char *log = std::getenv("EXPVITA_LAUNCH_LOG");
+    if (log != nullptr) {
+        fs::writeFile(log, uri);
+    }
+    return true;
+}
+
+std::string systemRoot() { return hostRoot + "/ur0"; }
 
 bool appInstalled(const std::string &titleId)
 {

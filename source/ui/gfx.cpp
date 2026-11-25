@@ -5,6 +5,8 @@
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_BMP
 #if defined(__GNUC__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -14,8 +16,11 @@
 #pragma GCC diagnostic pop
 #endif
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 namespace ui {
 
@@ -50,6 +55,7 @@ bool Gfx::init(SDL_Renderer *renderer, std::string &error)
     }
     disc_ = makeDisc(DiscSize);
     background_ = makeBackground();
+    startLoader();
     if (font(Font{18, Weight::Regular}) == nullptr) {
         error = "Font not found: " + platform::asset("fonts/Inter-Regular.otf");
         return false;
@@ -59,6 +65,14 @@ bool Gfx::init(SDL_Renderer *renderer, std::string &error)
 
 void Gfx::shutdown()
 {
+    stopLoader();
+    for (auto &thumb : thumbs_) {
+        if (thumb.second.texture != nullptr) {
+            SDL_DestroyTexture(thumb.second.texture);
+        }
+    }
+    thumbs_.clear();
+    clearWallpaper();
     for (auto &atlas : atlases_) {
         if (atlas.second.texture != nullptr) {
             SDL_DestroyTexture(atlas.second.texture);
@@ -92,7 +106,24 @@ void Gfx::shutdown()
     TTF_Quit();
 }
 
-void Gfx::endFrame() { ++frame_; }
+void Gfx::endFrame()
+{
+    ++frame_;
+    takeLoaded();
+    // Keep the covers of the last few screens; let the rest go.
+    if (thumbs_.size() > 160) {
+        for (auto it = thumbs_.begin(); it != thumbs_.end();) {
+            if (!it->second.pending && frame_ - it->second.lastUsed > 600) {
+                if (it->second.texture != nullptr) {
+                    SDL_DestroyTexture(it->second.texture);
+                }
+                it = thumbs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+}
 
 std::string Gfx::rendererName() const
 {
@@ -173,6 +204,18 @@ void Gfx::clear()
 
 void Gfx::background()
 {
+    if (wallpaper_ != nullptr) {
+        SDL_RenderCopy(renderer_, wallpaper_, nullptr, nullptr);
+        // A veil, darker at the top and bottom where the bars are, so text
+        // stays easy to read on any picture.
+        rect(0, 0, Width, Height, rgb(4, 10, 24, 120));
+        for (int i = 0; i < 12; ++i) {
+            const uint8_t a = static_cast<uint8_t>(110 - i * 9);
+            rect(0, i * 6.0f, Width, 6, rgb(4, 10, 24, a));
+            rect(0, Height - (i + 1) * 6.0f, Width, 6, rgb(4, 10, 24, a));
+        }
+        return;
+    }
     if (background_ != nullptr) {
         SDL_RenderCopy(renderer_, background_, nullptr, nullptr);
     } else {
@@ -708,6 +751,198 @@ void Gfx::qr(const std::string &textToEncode, float x, float y, float size)
                 rect(x + offset + col * cell, y + offset + row * cell, cell, cell,
                      rgb(8, 16, 34));
             }
+        }
+    }
+}
+
+namespace {
+
+// Area-average resize of an RGBA picture (crop x, y, cw, ch of the source to
+// w x h): what keeps a big photo smooth when made small.
+std::vector<uint8_t> resample(const uint8_t *src, int sw, int cx, int cy, int cw, int ch,
+                              int w, int h)
+{
+    std::vector<uint8_t> out(static_cast<size_t>(w) * h * 4);
+    for (int y = 0; y < h; ++y) {
+        const int y0 = cy + y * ch / h, y1 = std::max(y0 + 1, cy + (y + 1) * ch / h);
+        for (int x = 0; x < w; ++x) {
+            const int x0 = cx + x * cw / w, x1 = std::max(x0 + 1, cx + (x + 1) * cw / w);
+            unsigned sum[4] = {0, 0, 0, 0};
+            unsigned count = 0;
+            // Big steps are sampled, not summed whole: enough for a picture.
+            const int stepY = std::max(1, (y1 - y0) / 4), stepX = std::max(1, (x1 - x0) / 4);
+            for (int yy = y0; yy < y1; yy += stepY) {
+                for (int xx = x0; xx < x1; xx += stepX) {
+                    const uint8_t *p = src + (static_cast<size_t>(yy) * sw + xx) * 4;
+                    for (int c = 0; c < 4; ++c) sum[c] += p[c];
+                    ++count;
+                }
+            }
+            uint8_t *d = &out[(static_cast<size_t>(y) * w + x) * 4];
+            for (int c = 0; c < 4; ++c) d[c] = static_cast<uint8_t>(sum[c] / std::max(1u, count));
+        }
+    }
+    return out;
+}
+
+SDL_Texture *upload(SDL_Renderer *renderer, const std::vector<uint8_t> &pixels, int w, int h)
+{
+    SDL_Texture *texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ABGR8888,
+                                             SDL_TEXTUREACCESS_STATIC, w, h);
+    if (texture != nullptr) {
+        SDL_UpdateTexture(texture, nullptr, pixels.data(), w * 4);
+        SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND);
+    }
+    return texture;
+}
+
+} // namespace
+
+bool Gfx::setWallpaper(const std::string &path, std::string &error)
+{
+    int w = 0, h = 0, channels = 0;
+    if (!stbi_info(path.c_str(), &w, &h, &channels)) {
+        error = "Only PNG, JPG and BMP pictures can be used.";
+        return false;
+    }
+    if (static_cast<long long>(w) * h > 4096LL * 4096) {
+        error = "The picture is too big (at most 4096 x 4096).";
+        return false;
+    }
+    unsigned char *pixels = stbi_load(path.c_str(), &w, &h, &channels, 4);
+    if (pixels == nullptr) {
+        error = "The picture could not be read.";
+        return false;
+    }
+    // Cut to the screen's shape from the middle, then make it screen size.
+    int cw = w, ch = h;
+    if (static_cast<long long>(w) * Height > static_cast<long long>(h) * Width) {
+        cw = h * Width / Height;
+    } else {
+        ch = w * Height / Width;
+    }
+    const auto fitted = resample(pixels, w, (w - cw) / 2, (h - ch) / 2, cw, ch, Width, Height);
+    stbi_image_free(pixels);
+    SDL_Texture *texture = upload(renderer_, fitted, Width, Height);
+    if (texture == nullptr) {
+        error = "The picture could not be shown.";
+        return false;
+    }
+    SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_NONE);
+    clearWallpaper();
+    wallpaper_ = texture;
+    return true;
+}
+
+void Gfx::clearWallpaper()
+{
+    if (wallpaper_ != nullptr) {
+        SDL_DestroyTexture(wallpaper_);
+        wallpaper_ = nullptr;
+    }
+}
+
+SDL_Texture *Gfx::picture(const std::string &path, int size, int &w, int &h)
+{
+    const std::string id = std::to_string(size) + '|' + path;
+    auto found = thumbs_.find(id);
+    if (found != thumbs_.end()) {
+        found->second.lastUsed = frame_;
+        w = found->second.w;
+        h = found->second.h;
+        return found->second.texture;
+    }
+    Thumb &thumb = thumbs_[id];
+    thumb.pending = true;
+    thumb.lastUsed = frame_;
+    std::lock_guard<std::mutex> lock(loadMutex_);
+    loadQueue_.emplace_back(path, size);
+    return nullptr;
+}
+
+void Gfx::drawPicture(SDL_Texture *texture, float x, float y, float w, float h, uint8_t alpha)
+{
+    if (texture == nullptr) {
+        return;
+    }
+    SDL_SetTextureAlphaMod(texture, alpha);
+    SDL_SetTextureColorMod(texture, 255, 255, 255);
+    SDL_FRect box{std::round(x), std::round(y), std::round(w), std::round(h)};
+    SDL_RenderCopyF(renderer_, texture, nullptr, &box);
+}
+
+void Gfx::startLoader()
+{
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setstacksize(&attributes, 512 * 1024);
+    loaderRunning_ = pthread_create(&loader_, &attributes, loaderLoop, this) == 0;
+    pthread_attr_destroy(&attributes);
+}
+
+void Gfx::stopLoader()
+{
+    if (loaderRunning_) {
+        loaderStop_ = true;
+        pthread_join(loader_, nullptr);
+        loaderRunning_ = false;
+    }
+}
+
+void *Gfx::loaderLoop(void *self)
+{
+    Gfx &gfx = *static_cast<Gfx *>(self);
+    while (!gfx.loaderStop_) {
+        std::pair<std::string, int> job;
+        {
+            std::lock_guard<std::mutex> lock(gfx.loadMutex_);
+            if (!gfx.loadQueue_.empty()) {
+                // Newest first: what is on the screen now.
+                job = gfx.loadQueue_.back();
+                gfx.loadQueue_.pop_back();
+            }
+        }
+        if (job.first.empty()) {
+            usleep(10 * 1000);
+            continue;
+        }
+        Loaded result;
+        result.key = std::to_string(job.second) + '|' + job.first;
+        int w = 0, h = 0, channels = 0;
+        if (stbi_info(job.first.c_str(), &w, &h, &channels) &&
+            static_cast<long long>(w) * h <= 2048LL * 2048) {
+            unsigned char *pixels = stbi_load(job.first.c_str(), &w, &h, &channels, 4);
+            if (pixels != nullptr) {
+                const float scale = std::min(1.0f, float(job.second) / std::max(w, h));
+                result.w = std::max(1, static_cast<int>(w * scale));
+                result.h = std::max(1, static_cast<int>(h * scale));
+                result.pixels = resample(pixels, w, 0, 0, w, h, result.w, result.h);
+                stbi_image_free(pixels);
+            }
+        }
+        std::lock_guard<std::mutex> lock(gfx.loadMutex_);
+        gfx.loaded_.push_back(std::move(result));
+    }
+    return nullptr;
+}
+
+void Gfx::takeLoaded()
+{
+    std::vector<Loaded> ready;
+    {
+        std::lock_guard<std::mutex> lock(loadMutex_);
+        ready.swap(loaded_);
+    }
+    for (Loaded &item : ready) {
+        auto found = thumbs_.find(item.key);
+        if (found == thumbs_.end()) {
+            continue;
+        }
+        found->second.pending = false;
+        if (!item.pixels.empty()) {
+            found->second.texture = upload(renderer_, item.pixels, item.w, item.h);
+            found->second.w = item.w;
+            found->second.h = item.h;
         }
     }
 }

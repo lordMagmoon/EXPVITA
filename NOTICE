@@ -23,3 +23,8 @@ Bundled under their own licenses:
 - Lucide icons (assets/icons), ISC License (assets/icons/LICENSE).
 - QR Code generator by Project Nayuki, MIT; stb_image, public domain / MIT.
 - Mozilla CA certificate bundle (assets/cacert.pem), MPL 2.0.
+
+RetroFlow (jimbob4000) — the games screen reads RetroFlow's ROM and cover
+folders and opens RetroArch games the same way it does.
+AutoBoot (Rinnegatamante) — "Open when the Vita starts" writes the boot.cfg
+this plugin reads.
