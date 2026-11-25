@@ -87,6 +87,11 @@ public:
 
     void qr(const std::string &textToEncode, float x, float y, float size);
 
+    // Draws every letter the app uses into the font's atlas now, at start.
+    // A letter first drawn mid-screen means a texture update while the GPU
+    // is busy, which makes the Vita wait: that is a stutter.
+    void warmUp(Font font, const std::string &letters);
+
     // A wallpaper from any image file (PNG, JPG or BMP), cut to fill the
     // screen. False, with error set, when it cannot be used.
     bool setWallpaper(const std::string &path, std::string &error);
@@ -175,6 +180,7 @@ private:
     std::string qrText_;
     std::vector<bool> qrModules_;
     int qrSize_ = 0;
+    SDL_Texture *qrTexture_ = nullptr; // the code, one pixel per module
 };
 
 // The palette, close to the PS5's: deep blue, white text, a bright blue for

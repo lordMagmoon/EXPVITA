@@ -49,6 +49,24 @@ const Known Partitions[] = {
 
 // The host's own: what main_host.cpp feeds from the keyboard or a script.
 void setHeldButtons(uint32_t buttons) { heldButtons = buttons; }
+
+// The mouse (or a script's "tap") stands in for a finger.
+namespace {
+bool touching = false;
+int touchX = 0, touchY = 0;
+} // namespace
+void setTouch(bool down, int x, int y)
+{
+    touching = down;
+    touchX = x;
+    touchY = y;
+}
+bool touchPoint(int &x, int &y)
+{
+    x = touchX;
+    y = touchY;
+    return touching;
+}
 // What the "keyboard" answers on a PC: main_host.cpp calls this when its
 // script or the window has the text.
 void answerTextInput(const std::string &text, bool confirmed)

@@ -18,6 +18,7 @@
 #include <psp2/rtc.h>
 #include <psp2/sysmodule.h>
 #include <psp2/system_param.h>
+#include <psp2/touch.h>
 
 #include <cstdio>
 #include <cstring>
@@ -201,6 +202,7 @@ void init(const std::string &)
     // later is how a real failure shows.
     sceNetInit(&param);
     sceNetCtlInit();
+    sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
 
     SceAppUtilInitParam init;
     SceAppUtilBootParam boot;
@@ -458,6 +460,18 @@ bool appInstalled(const std::string &titleId)
     SceIoStat stat;
     std::memset(&stat, 0, sizeof(stat));
     return sceIoGetstat(("ux0:app/" + titleId).c_str(), &stat) >= 0;
+}
+
+bool touchPoint(int &x, int &y)
+{
+    SceTouchData data;
+    if (sceTouchPeek(SCE_TOUCH_PORT_FRONT, &data, 1) < 1 || data.reportNum < 1) {
+        return false;
+    }
+    // The panel reports 1920 x 1088: twice the screen.
+    x = data.report[0].x / 2;
+    y = data.report[0].y / 2;
+    return true;
 }
 
 } // namespace platform

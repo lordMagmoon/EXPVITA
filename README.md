@@ -18,6 +18,10 @@
 | **Auto Organizar** | Encontra arquivos soltos na raiz do `ux0:` (e sugere a pasta certa), pastas vazias fora das pastas do sistema, e **ports sem os dados**: lê o `eboot.bin` de cada app instalado, descobre que pasta `ux0:data/...` ele usa e avisa se ela falta ou está vazia. Nada muda sem você confirmar. |
 | **Ajustes** | Idioma, arquivos ocultos, ordenação, aviso de instalação, **papel de parede** (em Arquivos, △ numa imagem PNG/JPG/BMP → Usar como papel de parede) e **Abrir ao ligar o Vita**. |
 
+### Toque
+
+A tela da frente funciona em todo o app: um toque num item faz o mesmo que levar o foco até ele e apertar ✕ (em Jogos, o primeiro toque escolhe o jogo e o segundo abre, para não fechar o app sem querer). Os atalhos da barra de baixo (○ Voltar, △ Opções…) também respondem ao toque, e arrastar o dedo rola listas e grades.
+
 ### Abrir ao ligar o Vita (launcher)
 
 Usa o plugin **AutoBoot** (Rinnegatamante). Instale uma vez pelo **AutoPlugin 2 → Extras → AutoBoot** e reinicie. Depois, em Ajustes → Abrir ao ligar o Vita, o EXP VITA grava só o `ux0:data/AutoBoot/boot.cfg` (o `config.txt` do taiHEN nunca é alterado). Desligar devolve o app que estava antes.

@@ -597,6 +597,16 @@ struct App::State {
     {
         settings.load();
         settings.applyLanguage();
+        // Every letter the screens use, ready before the first frame: a
+        // letter drawn for the first time mid-screen makes the Vita stutter.
+        std::string letters;
+        for (char c = 32; c < 127; ++c) letters += c;
+        letters += "áàâãäéèêëíìîïóòôõöúùûüçñÁÀÂÃÉÊÍÓÔÕÚÇÑ·…–—•×→←©°ºª“”‘’";
+        for (const Font font : {Huge, Title, Heading, Body, BodyStrong, Small, SmallStrong, Tiny}) {
+            g.warmUp(font, letters);
+        }
+        // The memory cards the Files tile shows, read once now.
+        parts = platform::partitions();
         if (!settings.wallpaper.empty()) {
             std::string error;
             if (!g.setWallpaper(settings.wallpaper, error)) {
@@ -625,6 +635,74 @@ struct App::State {
     {
         return platform::circleConfirms() ? Button::Cross : Button::Circle;
     }
+    // ------------------------------------------------------------ touch
+    //
+    // Each frame, what is drawn says where it can be touched (hit). A quick
+    // touch runs what was drawn there in the last frame; a slide moves the
+    // focus, like the d-pad, so lists scroll under the finger.
+
+    struct Hit {
+        float x, y, w, h;
+        std::function<void()> run;
+    };
+    std::vector<Hit> hits;
+    uint32_t injected = 0;
+    bool touchDown = false, touchDragged = false;
+    int touchStartX = 0, touchStartY = 0, touchLastX = 0, touchLastY = 0;
+    float dragX = 0, dragY = 0;
+
+    void hit(float x, float y, float w, float h, std::function<void()> run)
+    {
+        hits.push_back({x, y, w, h, std::move(run)});
+    }
+    // A button press made by touch, seen by the screens as a real one.
+    void inject(uint32_t button) { injected |= button; }
+
+    void handleTouch()
+    {
+        int x = 0, y = 0;
+        const bool down = platform::touchPoint(x, y);
+        if (down && !touchDown) {
+            touchDown = true;
+            touchDragged = false;
+            touchStartX = touchLastX = x;
+            touchStartY = touchLastY = y;
+            dragX = dragY = 0;
+        } else if (down) {
+            const int dx = x - touchLastX, dy = y - touchLastY;
+            touchLastX = x;
+            touchLastY = y;
+            if (!touchDragged && std::abs(x - touchStartX) + std::abs(y - touchStartY) > 16) {
+                touchDragged = true;
+            }
+            if (touchDragged) {
+                // A finger going up shows what is further down.
+                const float stepY = screen == Screen::Games ? 92.0f : RowHeight;
+                const float stepX = 80.0f;
+                dragY += dy;
+                dragX += dx;
+                while (dragY <= -stepY) { inject(Button::Down); dragY += stepY; }
+                while (dragY >= stepY) { inject(Button::Up); dragY -= stepY; }
+                while (dragX <= -stepX) { inject(Button::Right); dragX += stepX; }
+                while (dragX >= stepX) { inject(Button::Left); dragX -= stepX; }
+            }
+        } else if (touchDown) {
+            touchDown = false;
+            if (!touchDragged) {
+                // The last thing drawn on top wins, as on the screen.
+                for (auto it = hits.rbegin(); it != hits.rend(); ++it) {
+                    if (touchStartX >= it->x && touchStartX < it->x + it->w &&
+                        touchStartY >= it->y && touchStartY < it->y + it->h) {
+                        if (it->run) {
+                            it->run();
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     bool pressed(uint32_t bit) const { return (input.pressed & bit) != 0; }
     bool repeated(uint32_t bit) const { return (input.repeated & bit) != 0; }
 
@@ -1643,6 +1721,8 @@ struct App::State {
             g.text(it->label, x, 515, Small, pal::Muted);
             x -= 32;
             drawGlyph(it->button, x, 511);
+            const uint32_t button = it->button;
+            hit(x - 10, 496, w + 52, 48, [this, button] { inject(button); });
             x -= 22;
         }
     }
@@ -1655,7 +1735,7 @@ struct App::State {
     }
 
     // A scrolling list: draws rows [first, last) around focus.
-    void drawList(int count, int focus, float &scroll, float x, float y, float w, float h,
+    void drawList(int count, int &focus, float &scroll, float x, float y, float w, float h,
                   const std::function<void(int, float, float, float, bool)> &row)
     {
         const float target = std::max(0.0f, std::min(focus * RowHeight - h / 2 + RowHeight / 2,
@@ -1672,6 +1752,13 @@ struct App::State {
                 focusBox(x, ry + 2, w, RowHeight - 4, 12);
             }
             row(i, x, ry, w, i == focus);
+            const float top = std::max(ry, y), bottom = std::min(ry + RowHeight, y + h);
+            if (bottom > top) {
+                hit(x, top, w, bottom - top, [this, &focus, i] {
+                    focus = i;
+                    inject(confirmButton());
+                });
+            }
         }
         SDL_RenderSetClipRect(g.renderer(), nullptr);
         if (count * RowHeight > h) {
@@ -1746,6 +1833,10 @@ struct App::State {
             if (i == homeFocus) {
                 g.outline(x, ty, size, size, 22, 3, rgb(255, 255, 255, 240));
             }
+            hit(x, ty, size, size, [this, i] {
+                homeFocus = i;
+                inject(confirmButton());
+            });
             const float iconSize = size * 0.46f;
             g.icon(Tiles[i].icon, x + (size - iconSize) / 2, ty + (size - iconSize) / 2,
                    iconSize, i == homeFocus ? pal::Text : pal::Muted);
@@ -1763,6 +1854,7 @@ struct App::State {
         g.glow(40, 412, pw, 46, 23, rgb(255, 255, 255), 8);
         g.round(40, 412, pw, 46, 23, rgb(255, 255, 255));
         g.text(open, 40 + pw / 2, 423, BodyStrong, rgb(10, 20, 40), Align::Center);
+        hit(40, 412, pw, 46, [this] { inject(confirmButton()); });
 
         // What the tile has to say, on the right.
         const float cx = 520, cy = heroY - 6, cw = 400, ch = 236;
@@ -2709,11 +2801,23 @@ struct App::State {
                     focused ? rgb(255, 255, 255) : rgb(255, 255, 255, 26));
             g.text(systems[i].label, px + widths[i] / 2, 74, BodyStrong,
                    focused ? rgb(10, 20, 40) : pal::Muted, Align::Center);
+            const float left = std::max(px, 60.0f), right = std::min(px + widths[i], 60 + railW);
+            if (right > left) {
+                hit(left, 62, right - left, 46, [this, i] {
+                    if (systemFocus != static_cast<int>(i)) {
+                        systemFocus = static_cast<int>(i);
+                        gameFocus = 0;
+                        gameScroll = 0;
+                    }
+                });
+            }
             px += widths[i] + 10;
         }
         SDL_RenderSetClipRect(g.renderer(), nullptr);
         drawGlyph(Button::L, 26, 74);
         drawGlyph(Button::R, 912, 74);
+        hit(10, 60, 50, 50, [this] { inject(Button::L); });
+        hit(900, 60, 60, 50, [this] { inject(Button::R); });
 
         // The covers.
         const library::System &system = systems[systemFocus];
@@ -2734,6 +2838,20 @@ struct App::State {
             const float x = left + (i % GameColumns) * (tile + gapX);
             const float y = top + 6 + (i / GameColumns) * rowH - gameScroll;
             const bool focused = i == gameFocus;
+            {
+                // Touch: the first touch picks the game, a second one plays it
+                // (opening a game closes EXP VITA, so never by accident).
+                const float top2 = std::max(y, top - 10), bottom2 = std::min(y + tile + 34, bottom + 10);
+                if (bottom2 > top2) {
+                    hit(x, top2, tile, bottom2 - top2, [this, i] {
+                        if (gameFocus == i) {
+                            inject(confirmButton());
+                        } else {
+                            gameFocus = i;
+                        }
+                    });
+                }
+            }
             if (focused) {
                 g.glow(x, y, tile, tile, 16, pal::Accent, 14);
             }
@@ -3086,6 +3204,10 @@ struct App::State {
         float y = 72;
         for (int i = 0; i < 6; ++i) {
             const float h = 62;
+            hit(28, y, 904, h, [this, i] {
+                settingsFocus = i;
+                inject(confirmButton());
+            });
             if (i == settingsFocus) {
                 focusBox(28, y, 904, h, 16);
             } else {
@@ -3212,6 +3334,12 @@ struct App::State {
             const float x = Gfx::Width - w * menu.slide;
             g.rect(x, 0, w, Gfx::Height, pal::Panel);
             g.rect(x, 0, 1, Gfx::Height, pal::Line);
+            if (menu.open) {
+                // Touching beside the menu closes it; the panel itself is not
+                // the screen under it.
+                hit(0, 0, Gfx::Width, Gfx::Height, [this] { inject(backButton()); });
+                hit(x, 0, w, Gfx::Height, nullptr);
+            }
             g.text(menu.title, x + 26, 26, Heading, pal::Text, Align::Left, int(w - 52));
             float y = 76;
             for (int i = 0; i < static_cast<int>(menu.items.size()); ++i) {
@@ -3219,6 +3347,12 @@ struct App::State {
                 const Color color = item.enabled ? pal::Text : pal::Faint;
                 if (i == menu.focus && menu.open) {
                     focusBox(x + 14, y, w - 28, 44, 12);
+                }
+                if (menu.open && item.enabled) {
+                    hit(x + 14, y, w - 28, 44, [this, i] {
+                        menu.focus = i;
+                        inject(confirmButton());
+                    });
                 }
                 g.icon(item.icon, x + 30, y + 12, 20, i == menu.focus ? pal::Text : (item.enabled ? pal::Muted : pal::Faint));
                 g.text(item.label, x + 64, y + 11, i == menu.focus ? BodyStrong : Body, color,
@@ -3234,6 +3368,7 @@ struct App::State {
             const float bodyH = lines.size() * g.lineHeight(Body) * 1.35f;
             const float h = 150 + bodyH;
             const float x = (Gfx::Width - w) / 2, y = (Gfx::Height - h) / 2;
+            hit(0, 0, Gfx::Width, Gfx::Height, nullptr); // the screen under it waits
             g.glow(x, y, w, h, 22, rgb(0, 0, 0), 18);
             g.round(x, y, w, h, 22, rgb(16, 30, 58, 252));
             g.outline(x, y, w, h, 22, 1, pal::Line);
@@ -3249,6 +3384,10 @@ struct App::State {
                 const std::string &label = dialog.buttons[i];
                 const float bw = std::max(120, g.textWidth(label, BodyStrong) + 44);
                 bx -= bw;
+                hit(bx, y + h - 70, bw, 50, [this, i] {
+                    dialog.focus = i;
+                    inject(confirmButton());
+                });
                 if (i == dialog.focus) {
                     g.glow(bx, y + h - 66, bw, 42, 21, rgb(255, 255, 255), 6);
                     g.round(bx, y + h - 66, bw, 42, 21, rgb(255, 255, 255));
@@ -3266,6 +3405,10 @@ struct App::State {
             g.rect(0, 0, Gfx::Width, Gfx::Height, pal::Shade.fade(jobShown));
             const float w = 600, h = 190;
             const float x = (Gfx::Width - w) / 2, y = (Gfx::Height - h) / 2;
+            hit(0, 0, Gfx::Width, Gfx::Height, nullptr);
+            if (job->cancellable) {
+                hit(x + w - 170, y + 128, 150, 48, [this] { inject(backButton()); });
+            }
             g.round(x, y, w, h, 22, rgb(16, 30, 58, 252));
             g.outline(x, y, w, h, 22, 1, pal::Line);
             uint64_t done = 0, total = 0;
@@ -3324,6 +3467,11 @@ struct App::State {
             lastScreen = screen;
         }
         input.update(buttons, seconds);
+        handleTouch();
+        input.pressed |= injected;
+        input.repeated |= injected;
+        injected = 0;
+        hits.clear();
         if (now - lastPoll > 1.0) {
             lastPoll = now;
             ip = platform::ipAddress();

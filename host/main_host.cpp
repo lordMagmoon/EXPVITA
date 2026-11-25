@@ -34,6 +34,7 @@
 
 namespace platform {
 void setHeldButtons(uint32_t buttons);
+void setTouch(bool down, int x, int y);
 void answerTextInput(const std::string &text, bool confirmed);
 bool textInputOpen();
 } // namespace platform
@@ -132,6 +133,7 @@ int window(app::Service &service)
     std::string typed;
     bool typing = false;
     Uint64 last = SDL_GetPerformanceCounter();
+    bool mouseDown = false;
     while (!stopRequested && !app.wantsQuit()) {
         SDL_Event event;
         if (platform::textInputOpen() && !typing) {
@@ -153,6 +155,14 @@ int window(app::Service &service)
                 } else if (event.key.keysym.sym == SDLK_BACKSPACE && !typed.empty()) {
                     typed.pop_back();
                 }
+            } else if (event.type == SDL_MOUSEBUTTONDOWN && event.button.button == SDL_BUTTON_LEFT) {
+                mouseDown = true;
+                platform::setTouch(true, event.button.x, event.button.y);
+            } else if (event.type == SDL_MOUSEMOTION && mouseDown) {
+                platform::setTouch(true, event.motion.x, event.motion.y);
+            } else if (event.type == SDL_MOUSEBUTTONUP && event.button.button == SDL_BUTTON_LEFT) {
+                mouseDown = false;
+                platform::setTouch(false, event.button.x, event.button.y);
             } else if (event.type == SDL_KEYDOWN || event.type == SDL_KEYUP) {
                 const auto found = keys.find(event.key.keysym.sym);
                 if (found != keys.end()) {
@@ -235,6 +245,25 @@ int script(app::Service &service, const std::string &file, const std::string &sh
             words >> ms;
             usleep(ms * 1000);
             step(0);
+        } else if (command == "tap") {
+            // tap X Y: a finger down and up again, like a quick touch.
+            int x = 0, y = 0;
+            words >> x >> y;
+            platform::setTouch(true, x, y);
+            step(0);
+            step(0);
+            platform::setTouch(false, x, y);
+            for (int i = 0; i < 4; ++i) step(0);
+        } else if (command == "drag") {
+            // drag X1 Y1 X2 Y2: the finger slides from one point to the other.
+            int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+            words >> x1 >> y1 >> x2 >> y2;
+            for (int i = 0; i <= 20; ++i) {
+                platform::setTouch(true, x1 + (x2 - x1) * i / 20, y1 + (y2 - y1) * i / 20);
+                step(0);
+            }
+            platform::setTouch(false, x2, y2);
+            for (int i = 0; i < 4; ++i) step(0);
         } else if (command == "bench") {
             // bench N [botão]: N quadros (apertando o botão a cada 8, se dado)
             // e o tempo médio por quadro.

@@ -73,6 +73,10 @@ void Gfx::shutdown()
     }
     thumbs_.clear();
     clearWallpaper();
+    if (qrTexture_ != nullptr) {
+        SDL_DestroyTexture(qrTexture_);
+        qrTexture_ = nullptr;
+    }
     for (auto &atlas : atlases_) {
         if (atlas.second.texture != nullptr) {
             SDL_DestroyTexture(atlas.second.texture);
@@ -728,6 +732,10 @@ void Gfx::qr(const std::string &textToEncode, float x, float y, float size)
         static uint8_t temp[qrcodegen_BUFFER_LEN_MAX];
         qrSize_ = 0;
         qrModules_.clear();
+        if (qrTexture_ != nullptr) {
+            SDL_DestroyTexture(qrTexture_);
+            qrTexture_ = nullptr;
+        }
         if (qrcodegen_encodeText(textToEncode.c_str(), temp, code, qrcodegen_Ecc_MEDIUM,
                                  1, 10, qrcodegen_Mask_AUTO, true)) {
             qrSize_ = qrcodegen_getSize(code);
@@ -743,15 +751,33 @@ void Gfx::qr(const std::string &textToEncode, float x, float y, float size)
     if (qrSize_ == 0) {
         return;
     }
+    if (qrTexture_ == nullptr) {
+        // One small texture, scaled up without smoothing: one draw instead
+        // of a rectangle per module (hundreds of GPU calls each frame).
+        std::vector<uint32_t> pixels(static_cast<size_t>(qrSize_) * qrSize_);
+        for (size_t i = 0; i < pixels.size(); ++i) {
+            pixels[i] = qrModules_[i] ? 0xFF221008u : 0xFFFFFFFFu; // ABGR: rgb(8,16,34)
+        }
+        qrTexture_ = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_ABGR8888,
+                                       SDL_TEXTUREACCESS_STATIC, qrSize_, qrSize_);
+        if (qrTexture_ == nullptr) {
+            return;
+        }
+        SDL_SetTextureScaleMode(qrTexture_, SDL_ScaleModeNearest);
+        SDL_UpdateTexture(qrTexture_, nullptr, pixels.data(), qrSize_ * 4);
+    }
     const float cell = std::floor((size - size * 0.12f) / qrSize_);
     const float offset = std::floor((size - cell * qrSize_) / 2);
-    for (int row = 0; row < qrSize_; ++row) {
-        for (int col = 0; col < qrSize_; ++col) {
-            if (qrModules_[row * qrSize_ + col]) {
-                rect(x + offset + col * cell, y + offset + row * cell, cell, cell,
-                     rgb(8, 16, 34));
-            }
-        }
+    const SDL_Rect box{static_cast<int>(x + offset), static_cast<int>(y + offset),
+                       static_cast<int>(cell * qrSize_), static_cast<int>(cell * qrSize_)};
+    SDL_RenderCopy(renderer_, qrTexture_, nullptr, &box);
+}
+
+void Gfx::warmUp(Font style, const std::string &letters)
+{
+    Atlas *atlas = nullptr;
+    for (size_t i = 0; i < letters.size();) {
+        glyph(style, nextCodepoint(letters, i), atlas);
     }
 }
 

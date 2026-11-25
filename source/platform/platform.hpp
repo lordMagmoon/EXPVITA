@@ -65,6 +65,10 @@ bool circleConfirms();
 // The buttons held now, as Button bits. On a PC they come from the
 // keyboard or a script (see host/main_host.cpp).
 uint32_t buttons();
+
+// The front touch screen: true while a finger is on it, with where, in
+// screen pixels (960 x 544).
+bool touchPoint(int &x, int &y);
 // Keeps the console from going to sleep; call it every frame.
 void keepAwake();
 // The local time as "14:05".
