@@ -2,6 +2,8 @@
 
 #include "archives.hpp"
 #include "autoboot.hpp"
+#include "catalog.hpp"
+#include "http.hpp"
 #include "covers.hpp"
 #include "file_ops.hpp"
 #include "fs_util.hpp"
@@ -1557,9 +1559,9 @@ struct App::State {
         } sections[] = {
             {organize::Kind::LooseFile, "Loose files", "Arquivos soltos"},
             {organize::Kind::EmptyFolder, "Empty folders", "Pastas vazias"},
-            {organize::Kind::MissingData, "Ports missing their data", "Ports sem os dados"},
-            {organize::Kind::EmptyData, "Ports with an empty data folder",
-             "Ports com a pasta de dados vazia"},
+            {organize::Kind::MissingData, "Apps missing their data", "Apps sem os dados"},
+            {organize::Kind::EmptyData, "Apps with an empty data folder",
+             "Apps com a pasta de dados vazia"},
         };
         for (const auto &section : sections) {
             const size_t count = report.count(section.kind);
@@ -1989,8 +1991,8 @@ struct App::State {
             } rows[] = {
                 {organize::Kind::LooseFile, "Loose files", "Arquivos soltos", pal::Accent},
                 {organize::Kind::EmptyFolder, "Empty folders", "Pastas vazias", pal::Accent},
-                {organize::Kind::MissingData, "Ports missing data", "Ports sem dados", pal::Warn},
-                {organize::Kind::EmptyData, "Empty port data", "Dados de port vazios", pal::Warn},
+                {organize::Kind::MissingData, "Apps missing data", "Apps sem dados", pal::Warn},
+                {organize::Kind::EmptyData, "Empty app data", "Dados de app vazios", pal::Warn},
             };
             float ry = y;
             for (const auto &row : rows) {
@@ -2995,6 +2997,213 @@ struct App::State {
 
     // ------------------------------------------------------------ organize screen
 
+
+    // ------------------------------------------------------------ data packs
+    //
+    // Homebrew (never ports) whose data folder is missing can get it from
+    // the NeoVitaDB catalog, when its author publishes a data pack on the
+    // project's own GitHub releases.
+
+    struct DataPack {
+        std::string app;    // the installed app's name
+        std::string titleId;
+        std::string folder; // the folder it asked for
+        catalog::Entry entry;
+    };
+
+    void findDataPacks(const std::vector<organize::Finding> &wanting)
+    {
+        if (ip.empty()) {
+            tell(L("No connection", "Sem conexão"),
+                 L("Connect the Vita to Wi-Fi to look for data on GitHub.",
+                   "Conecte o Vita ao Wi-Fi para buscar dados no GitHub."),
+                 false);
+            return;
+        }
+        struct Found {
+            std::vector<DataPack> ok;
+            std::vector<std::string> ports, missing, elsewhere;
+            std::string error;
+        };
+        auto found = std::make_shared<Found>();
+        const std::string caFile = service.caFile();
+        run(L("Looking in the homebrew catalog", "Consultando o catálogo de homebrews"),
+            [wanting, caFile, found](Job &job) {
+                job.progress(0, 0, "NeoVitaDB");
+                std::string json, error;
+                std::vector<catalog::Entry> entries;
+                if (!http::getToString(catalog::listUrl(), json, caFile, 32u << 20, error)) {
+                    found->error = error;
+                    return;
+                }
+                if (!catalog::parse(json, entries)) {
+                    found->error = L("The catalog could not be read.",
+                                     "Não deu para ler o catálogo.");
+                    return;
+                }
+                std::set<std::string> seen;
+                for (const organize::Finding &f : wanting) {
+                    if (f.titleId.empty() || !seen.insert(f.titleId).second) {
+                        continue;
+                    }
+                    const catalog::Entry *entry = catalog::find(entries, f.titleId);
+                    const std::string name = f.appTitle.empty() ? f.titleId : f.appTitle;
+                    if (entry == nullptr) {
+                        found->missing.push_back(name);
+                        continue;
+                    }
+                    switch (catalog::check(*entry)) {
+                    case catalog::Verdict::Ok:
+                        found->ok.push_back({name, f.titleId, f.path, *entry});
+                        break;
+                    case catalog::Verdict::Port: found->ports.push_back(name); break;
+                    case catalog::Verdict::NotGitHub: found->elsewhere.push_back(name); break;
+                    case catalog::Verdict::NoData: found->missing.push_back(name); break;
+                    }
+                }
+                job.ok = true;
+            },
+            [this, found](Job &job) {
+                if (job.cancel) {
+                    return;
+                }
+                if (!found->error.empty()) {
+                    tell(L("Catalog not reached", "Catálogo inacessível"),
+                         L("NeoVitaDB could not be reached. Check the Wi-Fi and try again. (",
+                           "Não deu para acessar o NeoVitaDB. Confira o Wi-Fi e tente de novo. (") +
+                             found->error + ")",
+                         false);
+                    return;
+                }
+                const auto names = [](const std::vector<std::string> &list) {
+                    std::string text;
+                    for (size_t i = 0; i < list.size() && i < 4; ++i) {
+                        text += (i ? ", " : "") + list[i];
+                    }
+                    if (list.size() > 4) {
+                        text += L(" and ", " e ") + std::to_string(list.size() - 4) +
+                                L(" more", " outros");
+                    }
+                    return text;
+                };
+                std::string notes;
+                if (!found->ports.empty()) {
+                    notes += "\n\n" + std::string(L("Ports, whose files come from the game you own "
+                                                    "(never downloaded): ",
+                                                    "Ports, cujos arquivos vêm do jogo que é seu "
+                                                    "(nunca baixados): ")) +
+                             names(found->ports) + ".";
+                }
+                if (!found->elsewhere.empty()) {
+                    notes += "\n\n" + std::string(L("Data outside the project's GitHub (not "
+                                                    "downloaded): ",
+                                                    "Dados fora do GitHub do projeto (não "
+                                                    "baixados): ")) +
+                             names(found->elsewhere) + ".";
+                }
+                if (!found->missing.empty()) {
+                    notes += "\n\n" + std::string(L("No data pack in the catalog: ",
+                                                    "Sem pacote de dados no catálogo: ")) +
+                             names(found->missing) + ".";
+                }
+                if (found->ok.empty()) {
+                    tell(L("Nothing to download", "Nada para baixar"),
+                         std::string(L("No homebrew here has a data pack on GitHub.",
+                                       "Nenhum homebrew daqui tem pacote de dados no GitHub.")) +
+                             notes,
+                         true);
+                    return;
+                }
+                std::string body;
+                uint64_t total = 0;
+                for (const DataPack &pack : found->ok) {
+                    body += "• " + pack.app +
+                            (pack.entry.dataSize ? "  (" + sizeText(pack.entry.dataSize) + ")" : "") +
+                            "\n";
+                    total += pack.entry.dataSize;
+                }
+                body += L("Into ux0:data, from each author's GitHub (NeoVitaDB catalog).",
+                          "Em ux0:data, do GitHub de cada autor (catálogo NeoVitaDB).");
+                const auto packs = found->ok;
+                ask(L("Download data for these homebrew?", "Baixar os dados destes homebrews?"),
+                    body + notes, {L("Download", "Baixar"), L("Cancel", "Cancelar")},
+                    [this, packs](int choice) {
+                        if (choice == 0) downloadDataPacks(packs);
+                    },
+                    "download");
+            });
+    }
+
+    void downloadDataPacks(const std::vector<DataPack> &packs)
+    {
+        struct Outcome {
+            std::vector<std::string> done, failed;
+        };
+        auto outcome = std::make_shared<Outcome>();
+        const std::string caFile = service.caFile();
+        const std::string dataRoot = platform::mainRoot() + "/data";
+        const std::string temp = platform::dataFolder() + "/datapack.zip";
+        run(L("Downloading data", "Baixando dados"),
+            [packs, caFile, dataRoot, temp, outcome](Job &job) {
+                fs::makeDirectories(platform::dataFolder());
+                for (const DataPack &pack : packs) {
+                    if (job.cancel) break;
+                    const int64_t free = platform::freeSpace(dataRoot);
+                    if (free >= 0 && pack.entry.dataSize * 3 > static_cast<uint64_t>(free)) {
+                        outcome->failed.push_back(pack.app + ": " +
+                                                  L("not enough free space", "espaço insuficiente"));
+                        continue;
+                    }
+                    std::string error;
+                    const std::string label = pack.app;
+                    if (!http::getToFile(pack.entry.data, temp, caFile, job.cancel,
+                                         [&job, &label](uint64_t done, uint64_t total) {
+                                             platform::keepAwake();
+                                             job.progress(done, total, label);
+                                         },
+                                         error)) {
+                        outcome->failed.push_back(pack.app + ": " + error);
+                        continue;
+                    }
+                    archives::Listing listing;
+                    if (!archives::read(temp, archives::Scan::Full, listing, error)) {
+                        fs::removeFile(temp);
+                        outcome->failed.push_back(pack.app + ": " + (error.empty() ? "zip" : error));
+                        continue;
+                    }
+                    ArchiveProgress observer(job, listing.totalSize);
+                    archives::Options options;
+                    const auto result =
+                        archives::extract(temp, listing, dataRoot + "/", options, observer);
+                    fs::removeFile(temp);
+                    if (result.ok) {
+                        outcome->done.push_back(pack.app);
+                    } else {
+                        outcome->failed.push_back(pack.app + ": " + result.message);
+                    }
+                }
+                job.ok = !outcome->done.empty();
+            },
+            [this, outcome](Job &job) {
+                std::string body;
+                if (!outcome->done.empty()) {
+                    body += L("Data installed for: ", "Dados instalados para: ");
+                    for (size_t i = 0; i < outcome->done.size(); ++i) {
+                        body += (i ? ", " : "") + outcome->done[i];
+                    }
+                    body += ".";
+                }
+                for (const std::string &line : outcome->failed) {
+                    body += (body.empty() ? "" : "\n") + std::string(L("Failed: ", "Falhou: ")) + line;
+                }
+                if (job.cancel) {
+                    body += (body.empty() ? "" : "\n") + std::string(L("Stopped.", "Interrompido."));
+                }
+                tell(L("Homebrew data", "Dados de homebrew"), body, outcome->failed.empty());
+                scanOrganize();
+            });
+    }
+
     void organizeInput()
     {
         if (pressed(backButton())) screen = Screen::Home;
@@ -3019,14 +3228,26 @@ struct App::State {
             if (f.kind == organize::Kind::LooseFile || f.kind == organize::Kind::EmptyFolder) {
                 f.selected = !f.selected;
             } else {
-                say(L("Copy the game's files into this folder: EXP VITA cannot make them.",
-                      "Copie os arquivos do jogo para esta pasta: o EXP VITA não consegue criá-los."));
+                findDataPacks({f});
             }
         }
         if (pressed(Button::Triangle)) {
             openMenu(L("Auto Organize", "Auto Organizar"),
                      {{L("Apply selected", "Aplicar selecionados"), "wand-sparkles", true,
                        [this] { applyOrganize(); }},
+                      {L("Find data on GitHub", "Buscar dados no GitHub"), "download",
+                       report.count(organize::Kind::MissingData) +
+                               report.count(organize::Kind::EmptyData) > 0,
+                       [this] {
+                           std::vector<organize::Finding> wanting;
+                           for (const auto &f : report.findings) {
+                               if (f.kind == organize::Kind::MissingData ||
+                                   f.kind == organize::Kind::EmptyData) {
+                                   wanting.push_back(f);
+                               }
+                           }
+                           findDataPacks(wanting);
+                       }},
                       {L("Analyze again", "Analisar de novo"), "refresh-cw", true,
                        [this] { scanOrganize(); }}});
         }
@@ -3047,10 +3268,10 @@ struct App::State {
                  "o resto para ux0:/download)."},
                 {"Empty folders outside the system's own folders are deleted.",
                  "Pastas vazias fora das pastas do sistema são apagadas."},
-                {"Every installed app is checked for the data folder it needs, so a port "
-                 "missing its game files is shown.",
-                 "Cada app instalado é conferido pela pasta de dados que ele precisa, então "
-                 "um port sem os arquivos do jogo aparece aqui."},
+                {"Every installed app is checked for the data folder it needs. Homebrew data "
+                 "can be fetched from its author's GitHub; a port's game files only you have.",
+                 "Cada app instalado é conferido pela pasta de dados que ele precisa. Dados de "
+                 "homebrew podem vir do GitHub do autor; os arquivos de jogo dos ports só você tem."},
                 {"Nothing changes until you look at the list and confirm.",
                  "Nada muda até você conferir a lista e confirmar."},
             };
@@ -3107,8 +3328,15 @@ struct App::State {
                      g.text(right, x + w - 14, y + 14, Small,
                             fixable ? pal::Muted : pal::Warn, Align::Right, 380);
                  });
-        drawHints({{confirmButton(), L("Select", "Selecionar")},
-                   {Button::Triangle, L("Apply", "Aplicar")},
+        const bool dataRow = orgFocus < static_cast<int>(orgRows.size()) &&
+                             orgRows[orgFocus].finding >= 0 &&
+                             (report.findings[orgRows[orgFocus].finding].kind ==
+                                  organize::Kind::MissingData ||
+                              report.findings[orgRows[orgFocus].finding].kind ==
+                                  organize::Kind::EmptyData);
+        drawHints({{confirmButton(), dataRow ? L("Find data", "Buscar dados")
+                                             : L("Select", "Selecionar")},
+                   {Button::Triangle, L("Options", "Opções")},
                    {backButton(), L("Back", "Voltar")}});
     }
 

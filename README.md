@@ -15,7 +15,7 @@
 | **Receber** | Mostra o endereço (só o IP, quando o Vita aceita a porta 80) e um QR code. No navegador do PC ou celular: arraste arquivos para a página, navegue no cartão, baixe, mova, apague, edite texto, e mande instalar VPKs. |
 | **Downloads** | Digite um link no teclado do Vita (□) ou cole na página. Fila, download em até 4 conexões com retomada e **histórico** salvo. |
 | **Instalar VPK** | Lista os VPKs em `ux0:`, `ux0:/vpk` e `ux0:/download` (e nas outras partições), com nome, Title ID e versão. Instala pelo mesmo método do VitaShell e avisa antes de apps com acesso estendido. |
-| **Auto Organizar** | Encontra arquivos soltos na raiz do `ux0:` (e sugere a pasta certa), pastas vazias fora das pastas do sistema, e **ports sem os dados**: lê o `eboot.bin` de cada app instalado, descobre que pasta `ux0:data/...` ele usa e avisa se ela falta ou está vazia. Nada muda sem você confirmar. |
+| **Auto Organizar** | Encontra arquivos soltos na raiz do `ux0:` (e sugere a pasta certa), pastas vazias fora das pastas do sistema, e **apps sem os dados**: lê o `eboot.bin` de cada app instalado, descobre que pasta `ux0:data/...` ele usa e avisa se ela falta ou está vazia. Para **homebrews**, ✕ na linha (ou △ → Buscar dados no GitHub) procura o pacote de dados no catálogo [NeoVitaDB](https://github.com/robin994/NeoVitaDB-Catalog) (sucessor do VitaDB) e baixa do GitHub do próprio autor, depois de você confirmar. **Ports nunca**: os arquivos deles são do jogo original, e só você pode fornecer. Nada muda sem você confirmar. |
 | **Ajustes** | Idioma, arquivos ocultos, ordenação, aviso de instalação, **papel de parede** (em Arquivos, △ numa imagem PNG/JPG/BMP → Usar como papel de parede) e **Abrir ao ligar o Vita**. |
 
 ### Toque

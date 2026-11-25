@@ -29,3 +29,7 @@ folders and opens RetroArch games the same way it does. Covers are downloaded fr
 hexflow-covers (jimbob4000), the collection RetroFlow uses.
 AutoBoot (Rinnegatamante) — "Open when the Vita starts" writes the boot.cfg
 this plugin reads.
+
+NeoVitaDB Catalog (robin994), which carries on VitaDB (Rinnegatamante) — the
+homebrew list Auto Organize looks up for missing data packs. Packs are
+downloaded from each homebrew author's own GitHub releases.

@@ -4,6 +4,7 @@
 //   tests/core_test.sh   (gera os VPKs de teste e roda este programa)
 
 #include "autoboot.hpp"
+#include "catalog.hpp"
 #include "file_ops.hpp"
 #include "fs_util.hpp"
 #include "library.hpp"
@@ -231,6 +232,39 @@ int main(int argc, char **argv)
         std::string config;
         fs::readFile(ur0 + "/tai/config.txt", config);
         check(config.find("AutoBoot.suprx") != std::string::npos, "config.txt intacto");
+    }
+
+    // Catálogo NeoVitaDB: lê o vita.json e só libera homebrew com dados no
+    // GitHub do próprio projeto; port nunca.
+    {
+        const std::string json = R"([
+  {"name": "QuickLaunch \u00c9", "type": "4", "titleid": "QLINSTLPP",
+   "source": "https://github.com/DRok17/QuickLaunch-Installer", "data_size": "2118498",
+   "data": "https://github.com/DRok17/QuickLaunch-Installer/releases/download/v1.4/data.zip"},
+  {"name": "Bully Vita", "type": "2", "titleid": "BULLY0000",
+   "source": "https://github.com/TheOfficialFloW/bully_vita",
+   "data": "https://github.com/TheOfficialFloW/bully_vita/releases/download/v1.0/gamefiles.zip"},
+  {"name": "Outro lugar", "type": "1", "titleid": "OUTRO0001",
+   "source": "https://github.com/a/b", "data": "https://archive.org/download/x/data.zip"},
+  {"name": "Repo alheio", "type": "5", "titleid": "ALHEIO001",
+   "source": "https://github.com/a/b", "data": "https://github.com/c/d/releases/download/1/x.zip"},
+  {"name": "Sem dados", "type": "4", "titleid": "SEMDADOS1", "source": "https://github.com/a/b", "data": ""}
+])";
+        std::vector<catalog::Entry> entries;
+        check(catalog::parse(json, entries) && entries.size() == 5, "catálogo: 5 entradas lidas");
+        if (entries.size() == 5) {
+            check(entries[0].name == "QuickLaunch \xc3\x89" && entries[0].dataSize == 2118498,
+                  "catálogo: \\u00c9 vira UTF-8 e o tamanho é lido");
+            check(catalog::check(entries[0]) == catalog::Verdict::Ok, "utilitário com dados no próprio GitHub: baixa");
+            check(catalog::check(entries[1]) == catalog::Verdict::Port, "port: nunca baixa");
+            check(catalog::check(entries[2]) == catalog::Verdict::NotGitHub, "dados no archive.org: não baixa");
+            check(catalog::check(entries[3]) == catalog::Verdict::NotGitHub, "dados no GitHub de outro repositório: não baixa");
+            check(catalog::check(entries[4]) == catalog::Verdict::NoData, "sem pacote de dados");
+            check(catalog::find(entries, "BULLY0000") == &entries[1] &&
+                      catalog::find(entries, "NADA00000") == nullptr,
+                  "busca por Title ID");
+        }
+        check(!catalog::parse("<html>fora do ar</html>", entries), "página de erro não passa por catálogo");
     }
 
     // Um eboot.bin de port grande: lido em pedaços, sem caber na memória, e
