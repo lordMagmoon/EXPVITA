@@ -48,10 +48,12 @@ std::string homeFor(const std::string &root, const std::string &name)
     if (ext == "vpk") {
         return root + "/vpk";
     }
+    // Only what a person downloads: archives and media. Never text or
+    // settings (.txt, .ini, .json, .xml, .cfg, .log): a plugin or the
+    // system may read one at the top of ux0: and break without it.
     static const char *const ToDownloads[] = {
         "zip", "7z", "rar", "tar", "gz", "xz", "bz2", "zst",
-        "png", "jpg", "jpeg", "gif", "bmp", "mp3", "mp4", "ogg",
-        "txt", "pdf", "ini", "json", "xml", "log",
+        "png", "jpg", "jpeg", "gif", "bmp", "mp3", "mp4", "ogg", "pdf",
     };
     for (const char *known : ToDownloads) {
         if (ext == known) {
@@ -409,16 +411,11 @@ Report scan(const std::string &root,
         }
         const std::string path = root + "/" + entry.name;
         const std::string lower = text::lower(entry.name);
-        if (lower == "data") {
-            // Only the folders right inside data: what is inside an app's
-            // own folder is the app's business, and may be needed empty.
-            findEmpty(path, 1, empty, cancel, visited, tick);
-        } else if (lower == "download" || lower == "vpk") {
+        // Only the person's own folders. A folder at the top of ux0: or in
+        // ux0:data may be empty on purpose (the system, a plugin, an app
+        // that never creates it again), and deleting one broke a Vita.
+        if (lower == "download" || lower == "vpk") {
             findEmpty(path, 3, empty, cancel, visited, tick);
-        } else if (!systemFolder(entry.name)) {
-            if (findEmpty(path, 3, empty, cancel, visited, tick)) {
-                empty.push_back(path);
-            }
         }
     }
     const std::string dataRoot = text::lower(root + "/data/");
@@ -439,9 +436,17 @@ Report scan(const std::string &root,
     return report;
 }
 
-Applied apply(const Report &report)
+Applied apply(const Report &report, const std::string &logPath)
 {
     Applied applied;
+    // Everything done, line by line, so undo() can put it back.
+    std::string log;
+    const auto record = [&](const std::string &line) {
+        log += line + "\n";
+        if (!logPath.empty()) {
+            fs::writeFile(logPath, log);
+        }
+    };
     for (const Finding &finding : report.findings) {
         if (!finding.selected) {
             continue;
@@ -464,6 +469,7 @@ Applied apply(const Report &report)
             std::string error;
             if (fileops::move(finding.path, target, error)) {
                 ++applied.moved;
+                record("MOVE\t" + finding.path + "\t" + target);
             } else {
                 applied.failed.push_back(finding.path + ": " + error);
             }
@@ -471,6 +477,7 @@ Applied apply(const Report &report)
             // Only if still empty: something may have arrived since the scan.
             if (emptyFolder(finding.path) && fs::removeFile(finding.path)) {
                 ++applied.removed;
+                record("RMDIR\t" + finding.path);
             } else if (emptyFolder(finding.path)) {
                 class Quiet : public fileops::Observer {
                 public:
@@ -480,6 +487,7 @@ Applied apply(const Report &report)
                 if (fileops::remove(finding.path, quiet, done, 0).status ==
                     fileops::Status::Ok) {
                     ++applied.removed;
+                    record("RMDIR\t" + finding.path);
                 } else {
                     applied.failed.push_back(finding.path);
                 }
@@ -487,6 +495,49 @@ Applied apply(const Report &report)
         }
     }
     return applied;
+}
+
+Undone undo(const std::string &logPath)
+{
+    Undone undone;
+    std::string log;
+    if (!fs::readFile(logPath, log)) {
+        return undone;
+    }
+    std::vector<std::string> lines;
+    size_t start = 0;
+    while (start < log.size()) {
+        const size_t end = log.find('\n', start);
+        lines.push_back(log.substr(start, end == std::string::npos ? std::string::npos : end - start));
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    // Last done, first undone.
+    for (auto it = lines.rbegin(); it != lines.rend(); ++it) {
+        const std::string &line = *it;
+        if (line.rfind("RMDIR\t", 0) == 0) {
+            const std::string path = line.substr(6);
+            if (fs::makeDirectories(path)) {
+                ++undone.folders;
+            } else {
+                undone.failed.push_back(path);
+            }
+        } else if (line.rfind("MOVE\t", 0) == 0) {
+            const std::string rest = line.substr(5);
+            const size_t tab = rest.find('\t');
+            if (tab == std::string::npos) continue;
+            const std::string from = rest.substr(0, tab), to = rest.substr(tab + 1);
+            std::string error;
+            if (!fileops::exists(from) && fileops::exists(to) && fileops::move(to, from, error)) {
+                ++undone.files;
+            } else {
+                undone.failed.push_back(from);
+            }
+        }
+    }
+    fs::removeFile(logPath + ".undone");
+    fs::renameFile(logPath, logPath + ".undone");
+    return undone;
 }
 
 } // namespace organize

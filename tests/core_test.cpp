@@ -85,29 +85,47 @@ int main(int argc, char **argv)
           "pasta de trabalho limpa depois de instalar");
 
     // Auto Organizar: um arquivo solto, uma pasta vazia, e o port sem dados.
+    // Só mexe no que é da pessoa: nada de pastas da raiz ou de ux0:data, nem
+    // arquivos de texto/configuração da raiz (um Vita quebrou assim).
     fs::writeFile(ux0 + "/jogo.vpk", "x");
     fs::writeFile(ux0 + "/id.dat", "sistema");
+    fs::writeFile(ux0 + "/config.txt", "de algum plugin");
+    fs::writeFile(ux0 + "/ajustes.ini", "de algum plugin");
     fs::makeDirectories(ux0 + "/data/vazia");
+    fs::makeDirectories(ux0 + "/qualquer");
+    fs::makeDirectories(ux0 + "/download/vazia");
     fs::makeDirectories(ux0 + "/tai");
     organize::Report report = organize::scan(ux0);
-    bool loose = false, emptyDir = false, missing = false, touchedSystem = false;
+    bool loose = false, emptyDir = false, missing = false, touchedSystem = false,
+         touchedRisky = false;
     for (const auto &f : report.findings) {
         loose |= f.kind == organize::Kind::LooseFile && f.path == ux0 + "/jogo.vpk" &&
                  f.destination == ux0 + "/vpk";
-        emptyDir |= f.kind == organize::Kind::EmptyFolder && f.path == ux0 + "/data/vazia";
+        emptyDir |= f.kind == organize::Kind::EmptyFolder && f.path == ux0 + "/download/vazia";
         missing |= f.kind == organize::Kind::MissingData && f.path == ux0 + "/data/gtasa" &&
                    f.appTitle == "Port de Teste";
         touchedSystem |= f.path == ux0 + "/id.dat" || f.path == ux0 + "/tai";
+        touchedRisky |= f.path == ux0 + "/config.txt" || f.path == ux0 + "/ajustes.ini" ||
+                        f.path == ux0 + "/data/vazia" || f.path == ux0 + "/qualquer";
     }
     check(loose, "arquivo .vpk solto vai para ux0:/vpk");
-    check(emptyDir, "pasta vazia em data é encontrada");
+    check(emptyDir, "pasta vazia em ux0:/download é encontrada");
     check(missing, "port sem ux0:data/gtasa é avisado");
     check(!touchedSystem, "id.dat e tai (sistema) não são tocados");
+    check(!touchedRisky, "pastas vazias da raiz/de data e .txt/.ini da raiz nunca são tocados");
     check(report.appsChecked == 1, "um app verificado");
 
-    const organize::Applied applied = organize::apply(report);
+    const std::string log = root + "/organize_log.txt";
+    const organize::Applied applied = organize::apply(report, log);
     check(applied.moved == 1 && fs::fileExists(ux0 + "/vpk/jogo.vpk"), "arquivo movido");
-    check(applied.removed >= 1 && !fs::directoryExists(ux0 + "/data/vazia"), "pasta vazia removida");
+    check(applied.removed >= 1 && !fs::directoryExists(ux0 + "/download/vazia"), "pasta vazia removida");
+    const organize::Undone undone = organize::undo(log);
+    check(undone.files == 1 && fs::fileExists(ux0 + "/jogo.vpk") && !fs::fileExists(ux0 + "/vpk/jogo.vpk"),
+          "desfazer: o arquivo volta para a raiz");
+    check(undone.folders >= 1 && fs::directoryExists(ux0 + "/download/vazia") &&
+              fs::fileExists(log + ".undone") && !fs::fileExists(log),
+          "desfazer: a pasta é recriada e o registro fica marcado como desfeito");
+    fs::removeFile(ux0 + "/jogo.vpk");
 
     fs::makeDirectories(ux0 + "/data/gtasa");
     fs::makeDirectories(ux0 + "/data/EXPVITA/staging");

@@ -6,7 +6,7 @@
 //
 // - Loose files at the top of ux0: (a VPK, an archive) that belong in a
 //   folder of their own.
-// - Empty folders outside the system's own folders.
+// - Empty folders inside ux0:/download and ux0:/vpk only (the person's own).
 // - Installed apps whose eboot.bin names a data folder (ports keep their
 //   game files in ux0:data/<name>) that is missing or empty.
 
@@ -50,9 +50,20 @@ struct Applied {
     std::vector<std::string> failed; // paths, with why
 };
 
-// Moves the selected loose files and removes the selected empty folders.
-// Missing data cannot be fixed here; those findings are only reported.
-Applied apply(const Report &report);
+// Moves the selected loose files and removes the selected empty folders,
+// writing each step to logPath (when given) for undo().
+// Missing data is not fixed here; those findings are only reported.
+Applied apply(const Report &report, const std::string &logPath = "");
+
+struct Undone {
+    unsigned files = 0;   // moved back
+    unsigned folders = 0; // made again
+    std::vector<std::string> failed;
+};
+
+// Puts back what the apply() that wrote logPath did, last step first, and
+// renames the log to logPath + ".undone".
+Undone undo(const std::string &logPath);
 
 // The data folders ("ux0:data/gtasa" as "gtasa") the eboot.bin at this path
 // names, unpacking its compressed segments 64 KB at a time, so a big port

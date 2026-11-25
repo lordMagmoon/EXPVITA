@@ -1647,7 +1647,7 @@ struct App::State {
                 auto applied = std::make_shared<organize::Applied>();
                 run(L("Organizing", "Organizando"),
                     [copy, applied](Job &job) {
-                        *applied = organize::apply(copy);
+                        *applied = organize::apply(copy, organizeLog());
                         job.ok = applied->failed.empty();
                     },
                     [this, applied](Job &) {
@@ -3204,6 +3204,30 @@ struct App::State {
             });
     }
 
+    static std::string organizeLog() { return platform::dataFolder() + "/organize_log.txt"; }
+
+    void undoOrganize()
+    {
+        ask(L("Undo the last tidy-up?", "Desfazer a última organização?"),
+            L("Moved files go back to where they were and deleted folders are made again.",
+              "Os arquivos movidos voltam para onde estavam e as pastas apagadas são recriadas."),
+            {L("Undo", "Desfazer"), L("Cancel", "Cancelar")},
+            [this](int choice) {
+                if (choice != 0) return;
+                const auto undone = organize::undo(organizeLog());
+                std::string body = std::to_string(undone.files) +
+                                   L(" file(s) moved back, ", " arquivo(s) de volta, ") +
+                                   std::to_string(undone.folders) +
+                                   L(" folder(s) made again.", " pasta(s) recriada(s).");
+                for (const std::string &path : undone.failed) {
+                    body += "\n" + std::string(L("Not undone: ", "Não desfeito: ")) + path;
+                }
+                tell(L("Undone", "Desfeito"), body, undone.failed.empty());
+                scanOrganize();
+            },
+            "undo-2");
+    }
+
     void organizeInput()
     {
         if (pressed(backButton())) screen = Screen::Home;
@@ -3248,6 +3272,8 @@ struct App::State {
                            }
                            findDataPacks(wanting);
                        }},
+                      {L("Undo the last tidy-up", "Desfazer a última organização"), "undo-2",
+                       fileops::exists(organizeLog()), [this] { undoOrganize(); }},
                       {L("Analyze again", "Analisar de novo"), "refresh-cw", true,
                        [this] { scanOrganize(); }}});
         }
@@ -3266,14 +3292,14 @@ struct App::State {
                  "rest to ux0:/download).",
                  "Arquivos soltos na raiz do ux0: vão para a pasta certa (VPKs para ux0:/vpk, "
                  "o resto para ux0:/download)."},
-                {"Empty folders outside the system's own folders are deleted.",
-                 "Pastas vazias fora das pastas do sistema são apagadas."},
+                {"Empty folders inside ux0:/download and ux0:/vpk are deleted; nothing else.",
+                 "Pastas vazias dentro de ux0:/download e ux0:/vpk são apagadas; nenhuma outra."},
                 {"Every installed app is checked for the data folder it needs. Homebrew data "
                  "can be fetched from its author's GitHub; a port's game files only you have.",
                  "Cada app instalado é conferido pela pasta de dados que ele precisa. Dados de "
                  "homebrew podem vir do GitHub do autor; os arquivos de jogo dos ports só você tem."},
-                {"Nothing changes until you look at the list and confirm.",
-                 "Nada muda até você conferir a lista e confirmar."},
+                {"Nothing changes until you confirm, and \u25b3 \u2192 Undo puts it all back.",
+                 "Nada muda até você confirmar, e \u25b3 \u2192 Desfazer põe tudo de volta."},
             };
             float y = 176;
             for (const auto &point : points) {
