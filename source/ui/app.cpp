@@ -4,6 +4,7 @@
 #include "autoboot.hpp"
 #include "catalog.hpp"
 #include "alive.hpp"
+#include "livearea.hpp"
 #include "audio.hpp"
 #include "collections.hpp"
 #include "requirements.hpp"
@@ -5455,6 +5456,76 @@ struct App::State {
 
     static std::string organizeLog() { return platform::dataFolder() + "/organize_log.txt"; }
 
+    // VitaShell's "Refresh LiveArea": apps in ux0:app the Vita stopped
+    // listing get their bubble back.
+    void refreshLiveArea()
+    {
+        ask(L("Refresh LiveArea?", "Atualizar LiveArea?"),
+            L("Looks for apps in ux0:app that are missing from the Vita's home screen (after \"Rebuild "
+              "database\", for one) and gives them their bubble back, as VitaShell's Refresh LiveArea does. "
+              "Apps already on the home screen are not touched.",
+              "Procura apps em ux0:app que sumiram da tela inicial do Vita (depois de \"Reconstruir banco de "
+              "dados\", por exemplo) e devolve as bolhas, como o Refresh LiveArea do VitaShell. Apps que já "
+              "aparecem não são mexidos."),
+            {L("Refresh", "Atualizar"), L("Cancel", "Cancelar")},
+            [this](int choice) {
+                if (choice != 0) return;
+                auto outcome = std::make_shared<livearea::Outcome>();
+                auto checked = std::make_shared<size_t>(0);
+                run(L("Refreshing LiveArea", "Atualizando a LiveArea"),
+                    [outcome, checked](Job &job) {
+                        const std::string ux0 = platform::mainRoot();
+                        const auto apps = livearea::installed(ux0, "EXPV00001");
+                        *checked = apps.size();
+                        std::vector<std::string> ids;
+                        for (const auto &app : apps) ids.push_back(app.titleId);
+                        std::vector<int> registered;
+                        std::string error;
+                        if (!platform::registeredApps(ids, registered, error)) {
+                            job.message = error;
+                            return;
+                        }
+                        *outcome = livearea::refresh(ux0, apps, registered,
+                                                     [&job](size_t done, size_t total, const std::string &title) {
+                                                         platform::keepAwake();
+                                                         job.progress(done, total, title);
+                                                     });
+                        job.ok = true;
+                    },
+                    [this, outcome, checked](Job &job) {
+                        libraryScanned = false;
+                        if (!job.ok) {
+                            tell(L("LiveArea", "LiveArea"), job.message, false);
+                            return;
+                        }
+                        std::string body;
+                        if (outcome->restored.empty() && outcome->failed.empty()) {
+                            body = std::to_string(*checked) +
+                                   L(" apps checked: all of them are already on the home screen.",
+                                     " apps conferidos: todos já aparecem na tela inicial.");
+                        } else {
+                            if (!outcome->restored.empty()) {
+                                body += std::to_string(outcome->restored.size()) +
+                                        L(" bubble(s) back:", " bolha(s) de volta:");
+                                for (size_t i = 0; i < outcome->restored.size() && i < 8; ++i) body += "\n• " + outcome->restored[i];
+                                if (outcome->restored.size() > 8) body += "\n…";
+                            }
+                            if (!outcome->failed.empty()) {
+                                body += std::string(body.empty() ? "" : "\n\n") + L("Not refreshed:", "Não atualizados:");
+                                for (size_t i = 0; i < outcome->failed.size() && i < 5; ++i) body += "\n• " + outcome->failed[i];
+                            }
+                        }
+                        if (!outcome->stuck.empty()) {
+                            body += L("\n\nOne app was left in ux0:temp/app: move it back to ux0:app in Files.",
+                                      "\n\nUm app ficou em ux0:temp/app: mova de volta para ux0:app em Arquivos.");
+                        }
+                        tell(L("LiveArea", "LiveArea"), body, outcome->failed.empty() && outcome->stuck.empty());
+                    },
+                    false);
+            },
+            "refresh-cw");
+    }
+
     void undoOrganize()
     {
         ask(L("Undo the last tidy-up?", "Desfazer a última organização?"),
@@ -5482,6 +5553,11 @@ struct App::State {
         if (pressed(backButton())) screen = Screen::Home;
         if (!organized) {
             if (pressed(confirmButton())) scanOrganize();
+            if (pressed(Button::Triangle)) {
+                openMenu(L("Auto Organize", "Auto Organizar"),
+                         {{L("Refresh LiveArea (bring bubbles back)", "Atualizar LiveArea (recuperar bolhas)"),
+                           "refresh-cw", true, [this] { refreshLiveArea(); }}});
+            }
             return;
         }
         const int count = static_cast<int>(orgRows.size());
@@ -5523,6 +5599,8 @@ struct App::State {
                        }},
                       {L("Undo the last tidy-up", "Desfazer a última organização"), "undo-2",
                        fileops::exists(organizeLog()), [this] { undoOrganize(); }},
+                      {L("Refresh LiveArea (bring bubbles back)", "Atualizar LiveArea (recuperar bolhas)"),
+                       "refresh-cw", true, [this] { refreshLiveArea(); }},
                       {L("Analyze again", "Analisar de novo"), "refresh-cw", true,
                        [this] { scanOrganize(); }}});
         }

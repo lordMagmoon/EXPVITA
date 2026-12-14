@@ -93,6 +93,10 @@ int installApp(const std::string &folder, const std::string &titleId,
                std::string &error);
 // Removes an installed app and its data from the LiveArea.
 int uninstallApp(const std::string &titleId, std::string &error);
+// For each title ID: 1 when the system's app list has it, 0 when not, -1
+// when it could not tell (scePromoterUtilityCheckExist). False, with error,
+// when the installer did not start.
+bool registeredApps(const std::vector<std::string> &titleIds, std::vector<int> &result, std::string &error);
 // Whether an app with this title ID is installed.
 bool appInstalled(const std::string &titleId);
 

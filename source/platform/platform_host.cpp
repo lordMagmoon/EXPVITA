@@ -215,6 +215,17 @@ int installApp(const std::string &folder, const std::string &titleId,
     return 0;
 }
 
+bool registeredApps(const std::vector<std::string> &titleIds, std::vector<int> &result, std::string &)
+{
+    // On a PC an app counts as missing from the list when its folder has a
+    // file named ".unregistered" (for tests).
+    result.clear();
+    for (const std::string &id : titleIds) {
+        result.push_back(fs::fileExists(mainRoot() + "/app/" + id + "/.unregistered") ? 0 : 1);
+    }
+    return true;
+}
+
 int uninstallApp(const std::string &titleId, std::string &error)
 {
     const std::string target = mainRoot() + "/app/" + titleId;

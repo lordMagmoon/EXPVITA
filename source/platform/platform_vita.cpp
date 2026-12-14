@@ -443,6 +443,23 @@ int installApp(const std::string &folder, const std::string &, std::string &erro
     return code < 0 ? code : 0;
 }
 
+bool registeredApps(const std::vector<std::string> &titleIds, std::vector<int> &result, std::string &error)
+{
+    result.assign(titleIds.size(), -1);
+    int code = 0;
+    if (!startPromoter(code)) {
+        error = "The system's package installer did not start (" + hexCode(code) + ").";
+        return false;
+    }
+    for (size_t i = 0; i < titleIds.size(); ++i) {
+        int res = 0;
+        const int ret = scePromoterUtilityCheckExist(titleIds[i].c_str(), &res);
+        result[i] = ret >= 0 ? 1 : 0;
+    }
+    stopPromoter();
+    return true;
+}
+
 int uninstallApp(const std::string &titleId, std::string &error)
 {
     sceAppMgrDestroyOtherApp();
