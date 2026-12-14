@@ -115,6 +115,15 @@ bool parse(const std::string &json, std::vector<Entry> &entries)
                 else if (key == "source") entry.source = value;
                 else if (key == "data") entry.data = value;
                 else if (key == "data_size") entry.dataSize = std::strtoull(value.c_str(), nullptr, 10);
+                else if (key == "id") entry.id = value;
+                else if (key == "author") entry.author = value;
+                else if (key == "version") entry.version = value;
+                else if (key == "description") entry.description = value;
+                else if (key == "url") entry.url = value;
+                else if (key == "icon") entry.icon = value;
+                else if (key == "date") entry.date = value;
+                else if (key == "size") entry.size = std::strtoull(value.c_str(), nullptr, 10);
+                else if (key == "downloads") entry.downloads = std::strtoull(value.c_str(), nullptr, 10);
                 else if (key == "type") {
                     entry.type = value == "1"   ? Type::Game
                                  : value == "2" ? Type::Port

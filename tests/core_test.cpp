@@ -3,9 +3,12 @@
 //
 //   tests/core_test.sh   (gera os VPKs de teste e roda este programa)
 
+#include "archives.hpp"
 #include "autoboot.hpp"
 #include "catalog.hpp"
 #include "shellplugin.hpp"
+#include "psp.hpp"
+#include "store.hpp"
 #include "file_ops.hpp"
 #include "fs_util.hpp"
 #include "library.hpp"
@@ -343,6 +346,142 @@ int main(int argc, char **argv)
         fs::readFile(ur0 + "/tai/config.txt", now);
         check(now == base, "plugin: troca interrompida é desfeita ao abrir");
         fs::removeFile(ur0 + "/tai/config.txt");
+    }
+
+    // PSP e PS1 (Adrenaline): título, ID e ícone de dentro de ISO, CSO e PBP.
+    {
+        psp::Info info;
+        check(psp::read("tests/fixtures/psp_test.iso", info) && info.title == "Jogo de Teste PSP" &&
+                  info.id == "ULUS10041" && info.category == "UG" && info.icon.compare(0, 4, "\x89PNG") == 0,
+              "PSP: ISO lido (título, ID sem traço, categoria e ícone)");
+        psp::Info cso;
+        check(psp::read("tests/fixtures/psp_test.cso", cso) && cso.title == info.title &&
+                  cso.id == info.id && cso.icon == info.icon,
+              "PSP: CSO compactado dá o mesmo que o ISO");
+        psp::Info pbp;
+        check(psp::read("tests/fixtures/ps1_test.pbp", pbp) && pbp.title == "Jogo de Teste PS1" &&
+                  pbp.category == "ME" && pbp.id == "SCUS94163" && !pbp.icon.empty(),
+              "PS1: EBOOT.PBP lido (categoria ME)");
+
+        // Na biblioteca: só com o Adrenaline instalado; PS1 em seção própria.
+        const std::string ur0 = platform::systemRoot();
+        std::string data;
+        fs::makeDirectories(ux0 + "/pspemu/ISO/Pasta");
+        fs::makeDirectories(ux0 + "/pspemu/PSP/GAME/SCUS94163");
+        fs::readFile("tests/fixtures/psp_test.iso", data);
+        fs::writeFile(ux0 + "/pspemu/ISO/jogo.iso", data);
+        fs::readFile("tests/fixtures/psp_test.cso", data);
+        fs::writeFile(ux0 + "/pspemu/ISO/Pasta/outro.cso", data);
+        fs::writeFile(ux0 + "/pspemu/ISO/nao_e_jogo.txt", "x");
+        fs::readFile("tests/fixtures/ps1_test.pbp", data);
+        fs::writeFile(ux0 + "/pspemu/PSP/GAME/SCUS94163/EBOOT.PBP", data);
+        auto list = library::scan({ux0, ur0, "EXPV00001", {}});
+        bool anyPsp = false;
+        for (const auto &sys : list) anyPsp |= sys.kind == library::Kind::Psp;
+        check(!anyPsp, "PSP: sem o Adrenaline, a seção não aparece");
+        fs::makeDirectories(ux0 + "/app/PSPEMUCFW");
+        fs::writeFile(ux0 + "/app/PSPEMUCFW/eboot.bin", "x");
+        list = library::scan({ux0, ur0, "EXPV00001", {}});
+        const library::System *pspSys = nullptr, *ps1Sys = nullptr;
+        for (const auto &sys : list) {
+            if (sys.id == "PSP") pspSys = &sys;
+            if (sys.id == "PS1_ADRENALINE") ps1Sys = &sys;
+        }
+        check(pspSys && pspSys->games.size() == 2 && pspSys->games[0].title == "Jogo de Teste PSP" &&
+                  pspSys->games[0].coverUrl == std::string(library::CoversBase) + "PSP/ULUS10041.png" &&
+                  !pspSys->games[0].cover.empty(),
+              "PSP: ISO e CSO (também numa subpasta) aparecem, com capa online pelo ID e ícone do jogo");
+        check(ps1Sys && ps1Sys->games.size() == 1 &&
+                  ps1Sys->games[0].coverUrl == std::string(library::CoversBase) + "PS1/SCUS94163.png",
+              "PS1: EBOOT.PBP vai para a seção PS1 (Adrenaline)");
+        check(fs::directoryExists(ux0 + "/data/EXPVITA/psp") && !fs::listEntries(ux0 + "/data/EXPVITA/psp").empty(),
+              "PSP: o que foi lido fica guardado para a próxima vez");
+
+        // Lançador do RetroFlow: o boot.bin leva o caminho em minúsculas em 0x40.
+        std::string error;
+        check(!psp::writeLauncherBoot(ux0, ux0 + "/pspemu/ISO/jogo.iso", error) && error == "nolauncher",
+              "PSP: sem o lançador do RetroFlow, avisa");
+        fs::makeDirectories(ux0 + "/app/RETROLNCR");
+        fs::writeFile(ux0 + "/app/RETROLNCR/eboot.bin", "x");
+        fs::makeDirectories(ux0 + "/app/RETROFLOW/payloads");
+        fs::writeFile(ux0 + "/app/RETROFLOW/payloads/boot.bin", std::string(0x200, '\x07'));
+        check(psp::writeLauncherBoot(ux0, "ux0:/pspemu/ISO/Jogo.ISO", error), "PSP: boot.bin gravado");
+        std::string boot;
+        fs::readFile(ux0 + "/app/RETROLNCR/data/boot.bin", boot);
+        check(boot.size() == 0x200 && boot.compare(0x40, 23, "ux0:pspemu/iso/jogo.iso") == 0 &&
+                  boot[0x40 + 23] == '\0' && boot[0x04] == 1 && boot[0x08] == 0 && boot[0x1FF] == '\x07',
+              "PSP: caminho em minúsculas sem a barra, driver Inferno, resto do modelo intacto");
+    }
+
+    // Arquivos divididos em partes e "Extrair jogos de PSP": só os ISO/CSO,
+    // direto na pasta, sem as pastas de dentro do arquivo.
+    {
+        const std::string parts = root + "/partes";
+        fs::makeDirectories(parts);
+        for (const char *name : {"a.part1.rar", "a.part2.rar", "a.part3.rar", "b.part01.rar",
+                                 "b.part02.rar", "c.rar", "c.r00", "c.r01", "d.rar"}) {
+            fs::writeFile(parts + "/" + name, "x");
+        }
+        check(archives::volumes(parts + "/a.part1.rar").size() == 3, "partes: a.part1.rar + part2 + part3");
+        check(archives::volumes(parts + "/b.part01.rar").size() == 2 &&
+                  archives::volumes(parts + "/b.part01.rar")[1] == parts + "/b.part02.rar",
+              "partes: b.part01.rar mantém os zeros");
+        check(archives::volumes(parts + "/c.rar").size() == 3 &&
+                  archives::volumes(parts + "/c.rar")[2] == parts + "/c.r01",
+              "partes: c.rar + c.r00 + c.r01");
+        check(archives::volumes(parts + "/d.rar").size() == 1, "partes: RAR inteiro é uma parte só");
+
+        std::string data;
+        for (const char *piece : {"psp_split.7z.001", "psp_split.7z.002"}) {
+            fs::readFile(std::string("tests/fixtures/") + piece, data);
+            fs::writeFile(parts + "/" + piece, data);
+        }
+        const std::string first = parts + "/psp_split.7z.001";
+        check(archives::volumes(first).size() == 2, "partes: .7z.001 + .7z.002");
+        archives::Listing listing;
+        std::string error;
+        check(archives::read(first, archives::Scan::Full, listing, error) && listing.fileCount == 2,
+              "7z em duas partes é lido como um só (" + error + ")");
+        const std::string iso = root + "/iso_out";
+        fs::makeDirectories(iso);
+        archives::Options options;
+        options.place = [](const std::string &entry, bool directory) -> std::string {
+            if (directory || !psp::isGameFile(entry)) return "";
+            return entry.substr(entry.find_last_of('/') + 1);
+        };
+        class Quiet : public archives::Observer {
+        public:
+            bool cancelRequested() override { return false; }
+            void onProgress(const archives::Progress &) override {}
+        } quiet;
+        const auto result = archives::extract(first, listing, iso + "/", options, quiet);
+        std::string original, extracted;
+        fs::readFile("tests/fixtures/psp_test.iso", original);
+        fs::readFile(iso + "/psp_test.iso", extracted);
+        check(result.ok && extracted == original && !fs::fileExists(iso + "/leia.txt") &&
+                  !fs::directoryExists(iso + "/Pasta do Jogo"),
+              "extrair jogos de PSP: só o ISO, direto na pasta, idêntico ao original");
+    }
+
+    // Loja: homebrew de PSP vai para PSP/GAME/<pasta do jogo>, sem o resto.
+    {
+        const std::vector<std::string> entries{"Pacote/PSP/GAME/MEUJOGO/EBOOT.PBP",
+                                               "Pacote/PSP/GAME/MEUJOGO/dados/a.bin", "Pacote/leia.txt"};
+        const auto folders = store::ebootFolders(entries);
+        check(store::pspPlace(folders, entries[0], "X") == "MEUJOGO/EBOOT.PBP" &&
+                  store::pspPlace(folders, entries[1], "X") == "MEUJOGO/dados/a.bin" &&
+                  store::pspPlace(folders, entries[2], "X").empty(),
+              "loja PSP: a pasta do jogo vai inteira, o resto fica de fora");
+        const auto top = store::ebootFolders({"EBOOT.PBP", "data/b.bin"});
+        check(store::pspPlace(top, "EBOOT.PBP", "Meu App") == "Meu App/EBOOT.PBP" &&
+                  store::pspPlace(top, "data/b.bin", "Meu App") == "Meu App/data/b.bin",
+              "loja PSP: EBOOT.PBP solto ganha uma pasta com o nome do app");
+        check(store::safeName("Jogo: Ed./2 <Beta>") == "Jogo Ed2 Beta", "loja: nome de pasta seguro");
+        std::vector<catalog::Entry> apps;
+        check(catalog::parse(R"([{"name": "App", "author": "Autor", "version": "v1", "url": "https://github.com/a/b/releases/download/1/App.vpk", "icon": "abc.png", "size": "123", "downloads": "45", "type": "4", "titleid": "APPX00001"}])", apps) &&
+                  apps.size() == 1 && apps[0].author == "Autor" && apps[0].size == 123 &&
+                  apps[0].downloads == 45 && apps[0].icon == "abc.png",
+              "loja: campos do VitaHomebrewDB lidos");
     }
 
     // Um eboot.bin de port grande: lido em pedaços, sem caber na memória, e

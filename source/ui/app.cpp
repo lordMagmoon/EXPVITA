@@ -4,11 +4,13 @@
 #include "autoboot.hpp"
 #include "catalog.hpp"
 #include "shellplugin.hpp"
+#include "store.hpp"
 #include "http.hpp"
 #include "covers.hpp"
 #include "file_ops.hpp"
 #include "fs_util.hpp"
 #include "library.hpp"
+#include "psp.hpp"
 #include "organize.hpp"
 #include "platform.hpp"
 #include "text.hpp"
@@ -148,6 +150,11 @@ bool isArchive(const std::string &name)
         if (ext == k) {
             return true;
         }
+    }
+    // The first piece of a split archive: name.7z.001, name.zip.001.
+    if (ext == "001") {
+        const std::string inner = extOf(name.substr(0, name.size() - 4));
+        if (inner == "7z" || inner == "zip" || inner == "rar") return true;
     }
     return false;
 }
@@ -379,6 +386,7 @@ struct Settings {
     bool showHidden = false;
     int sort = 0; // fs::SortOrder
     bool warnInstall = true;
+    bool toldAdrenalinePick = false;
     std::string wallpaper; // a copy kept in the data folder, "" for none
 
     std::string file() const { return platform::dataFolder() + "/settings.ini"; }
@@ -401,6 +409,7 @@ struct Settings {
             if (key == "hidden") showHidden = value == "1";
             if (key == "sort") sort = std::max(0, std::min(3, std::atoi(value.c_str())));
             if (key == "warn_install") warnInstall = value != "0";
+            if (key == "told_adrenaline") toldAdrenalinePick = value == "1";
             if (key == "wallpaper") wallpaper = value;
         }
     }
@@ -410,7 +419,7 @@ struct Settings {
         fs::writeFile(file(), "language=" + language + "\nhidden=" +
                                   (showHidden ? "1" : "0") + "\nsort=" +
                                   std::to_string(sort) + "\nwarn_install=" +
-                                  (warnInstall ? "1" : "0") + "\nwallpaper=" + wallpaper +
+                                  (warnInstall ? "1" : "0") + "\nwallpaper=" + wallpaper + "\ntold_adrenaline=" + (toldAdrenalinePick ? "1" : "0") +
                                   "\n");
     }
     void applyLanguage() const
@@ -451,7 +460,7 @@ struct Toast {
     double until = 0;
 };
 
-enum class Screen { Home, Games, Files, Downloads, Receive, Install, Organize, Settings, About };
+enum class Screen { Home, Games, Store, Files, Downloads, Receive, Install, Organize, Settings, About };
 
 struct Tile {
     Screen screen;
@@ -462,8 +471,11 @@ struct Tile {
 
 const Tile Tiles[] = {
     {Screen::Games, "gamepad-2", "Games", "Jogos",
-     "Your Vita games and the RetroArch systems from RetroFlow's folders, with covers.",
-     "Seus jogos de Vita e os sistemas do RetroArch nas pastas do RetroFlow, com capas."},
+     "Your Vita, PSP and PS1 games and the RetroArch systems, with covers.",
+     "Seus jogos de Vita, PSP e PS1 e os sistemas do RetroArch, com capas."},
+    {Screen::Store, "shopping-bag", "Store", "Loja",
+     "Vita and PSP homebrew from VitaHomebrewDB, installed right here.",
+     "Homebrews de Vita e PSP do VitaHomebrewDB, instalados aqui mesmo."},
     {Screen::Files, "folder-open", "Files", "Arquivos",
      "Browse every partition: copy, move, rename, delete, extract archives and install VPKs.",
      "Navegue por todas as partições: copie, mova, renomeie, apague, extraia arquivos e instale VPKs."},
@@ -576,6 +588,21 @@ struct App::State {
     int settingsFocus = 0;
     shellplugin::State pluginState;
 
+    // Store: the catalog is read on a thread of its own.
+    std::vector<catalog::Entry> storeVita, storePsp;
+    std::vector<catalog::Entry> storeVitaResult, storePspResult;
+    std::mutex storeMutex;
+    bool storeLoading = false, storeLoaded = false, storeReady = false, storeFromCache = false;
+    std::string storeError, storeErrorResult;
+    pthread_t storeThread{};
+    bool storeThreadStarted = false;
+    std::unique_ptr<store::Icons> storeIcons;
+    int storeTab = 0, storeFocus = 0;
+    float storeScroll = 0;
+    std::string storeSearch;
+    std::vector<int> storeView;
+    bool storeViewDirty = true;
+
     // Games: the library is read on a thread of its own.
     std::vector<library::System> systems;
     bool libraryScanned = false;
@@ -627,6 +654,9 @@ struct App::State {
         libraryStop = true;
         if (libraryThreadStarted) {
             pthread_join(libraryThread, nullptr);
+        }
+        if (storeThreadStarted) {
+            pthread_join(storeThread, nullptr);
         }
     }
 
@@ -787,6 +817,8 @@ struct App::State {
             findVpks();
         } else if (next == Screen::Downloads) {
             downloadFocus = 0;
+        } else if (next == Screen::Store) {
+            if (!storeLoaded && !storeLoading) loadStore();
         } else if (next == Screen::Games) {
             if (!libraryScanned) {
                 scanLibrary();
@@ -1198,6 +1230,83 @@ struct App::State {
             "file-archive");
     }
 
+    // Only the PSP disc images inside an archive (.iso .cso .zso .dax),
+    // straight into ux0:pspemu/ISO, without the archive's folders, then
+    // the archive (every part of it) can go.
+    void extractPspGames(const std::string &path)
+    {
+        const std::string isoFolder = platform::mainRoot() + "/pspemu/ISO";
+        struct Outcome {
+            std::vector<std::string> games;
+        };
+        auto outcome = std::make_shared<Outcome>();
+        run(L("Extracting PSP games", "Extraindo jogos de PSP"),
+            [path, isoFolder, outcome](Job &job) {
+                archives::Listing listing;
+                std::string error;
+                if (!archives::read(path, archives::Scan::Full, listing, error)) {
+                    job.message = error.empty() ? L("Stopped.", "Interrompido.") : error;
+                    return;
+                }
+                uint64_t total = 0;
+                for (const archives::Entry &e : listing.entries) {
+                    // Disc images only: an EBOOT.PBP needs its own folder in PSP/GAME.
+                    if (!e.directory && psp::isGameFile(e.path) && extOf(e.path) != "pbp") {
+                        total += e.size;
+                        outcome->games.push_back(baseName(e.path));
+                    }
+                }
+                if (outcome->games.empty()) {
+                    job.message = L("There is no PSP disc image (ISO, CSO, ZSO or DAX) in this archive.",
+                                    "Não há imagem de jogo de PSP (ISO, CSO, ZSO ou DAX) neste arquivo.");
+                    return;
+                }
+                const int64_t free = platform::freeSpace(isoFolder);
+                if (free >= 0 && total > static_cast<uint64_t>(free)) {
+                    job.message = L("Not enough free space.", "Espaço livre insuficiente.");
+                    return;
+                }
+                fs::makeDirectories(isoFolder);
+                ArchiveProgress observer(job, total);
+                archives::Options options;
+                options.place = [](const std::string &entry, bool directory) -> std::string {
+                    if (directory || extOf(entry) == "pbp" || !psp::isGameFile(entry)) return "";
+                    return baseName(entry);
+                };
+                const auto result = archives::extract(path, listing, isoFolder + "/", options, observer);
+                job.ok = result.ok;
+                job.message = result.cancelled ? L("Stopped.", "Interrompido.") : result.message;
+            },
+            [this, path, outcome](Job &job) {
+                if (!job.ok) {
+                    tell(L("Not extracted", "Não extraído"), job.message, false);
+                    reload();
+                    return;
+                }
+                libraryScanned = false; // the Games screen looks again
+                std::string names;
+                for (size_t i = 0; i < outcome->games.size() && i < 4; ++i) {
+                    names += "\n\u2022 " + outcome->games[i];
+                }
+                const auto parts = archives::volumes(path);
+                ask(L("PSP games extracted", "Jogos de PSP extraídos"),
+                    std::string(L("In ux0:pspemu/ISO, ready in Games:", "Em ux0:pspemu/ISO, prontos em Jogos:")) +
+                        names + "\n\n" +
+                        (parts.size() > 1
+                             ? std::string(L("Delete the archive (all ", "Apagar o arquivo compactado (todas as ")) +
+                                   std::to_string(parts.size()) + L(" parts) now?", " partes) agora?")
+                             : std::string(L("Delete the archive now?", "Apagar o arquivo compactado agora?"))),
+                    {L("Keep it", "Manter"), L("Delete", "Apagar")},
+                    [this, parts](int choice) {
+                        if (choice == 1) {
+                            for (const std::string &part : parts) fs::removeFile(part);
+                        }
+                        reload();
+                    },
+                    "gamepad-2");
+            });
+    }
+
     void properties(const std::string &path)
     {
         run(L("Measuring", "Calculando"),
@@ -1239,6 +1348,8 @@ struct App::State {
         if (hasItem && !folder && isArchive(path)) {
             items.push_back({L("Extract here", "Extrair aqui"), "file-archive", !system,
                              [this, path] { extract(path); }});
+            items.push_back({L("Extract PSP games (ISO/CSO)", "Extrair jogos de PSP (ISO/CSO)"),
+                             "gamepad-2", true, [this, path] { extractPspGames(path); }});
         }
         items.push_back({L("Copy", "Copiar"), "copy", !chosen.empty(), [this, chosen] {
                              clipboard = chosen;
@@ -1831,7 +1942,7 @@ struct App::State {
     {
         drawTopBar("");
         // The tiles: the one with the focus is bigger and lit.
-        const float small = 92, big = 122, gap = 18;
+        const float small = 82, big = 114, gap = 14; // nine tiles fit
         float x = 40;
         const float rowY = 78;
         for (int i = 0; i < TileCount; ++i) {
@@ -2619,8 +2730,16 @@ struct App::State {
         State &state = *static_cast<State *>(self);
         std::vector<library::System> list;
         try {
-            list = library::scan({platform::mainRoot(), platform::systemRoot(), "EXPV00001"},
-                                 &state.libraryStop);
+            library::Places places{platform::mainRoot(), platform::systemRoot(), "EXPV00001", {}};
+            places.pspemu.push_back(platform::mainRoot() + "/pspemu");
+            // A second memory card (SD2Vita in the game-card slot, or the
+            // Sony card next to an SD2Vita) can hold Adrenaline games too.
+            for (const std::string &other : {std::string("uma0:"), std::string("imc0:")}) {
+                if (other != platform::mainRoot() && fs::directoryExists(other + "/pspemu")) {
+                    places.pspemu.push_back(other + "/pspemu");
+                }
+            }
+            list = library::scan(places, &state.libraryStop);
         } catch (...) {
         }
         std::lock_guard<std::mutex> lock(state.libraryMutex);
@@ -2696,12 +2815,55 @@ struct App::State {
                  false);
             return;
         }
+        if (system.kind == library::Kind::RetroArch && game.path.find('&') != std::string::npos) {
+            // RetroArch cuts the game's path at the first "&".
+            tell(game.title,
+                 L("RetroArch cannot open a file whose name has \"&\". Rename it (in Files, "
+                   "\u25b3 \u2192 Rename) without that character, then try again.",
+                   "O RetroArch não abre arquivos com \"&\" no nome. Renomeie (em Arquivos, "
+                   "\u25b3 \u2192 Renomear) sem esse caractere e tente de novo."),
+                 false);
+            return;
+        }
         std::string error;
+        std::string uri = library::launchUri(system, game);
+        if (system.kind == library::Kind::Psp) {
+            // RetroFlow's launcher boots this very game. Without it,
+            // Adrenaline opens and the game is picked there: Adrenaline
+            // takes no game to start from another app.
+            if (!psp::writeLauncherBoot(platform::mainRoot(), game.path, error)) {
+                if (!platform::appInstalled(library::AdrenalineTitleId)) {
+                    tell(L("Adrenaline is not installed", "O Adrenaline não está instalado"),
+                         L("PSP and PS1 games open in Adrenaline. Install it and try again.",
+                           "Jogos de PSP e PS1 abrem no Adrenaline. Instale e tente de novo."),
+                         false);
+                    return;
+                }
+                uri = std::string("psgm:play?titleid=") + library::AdrenalineTitleId;
+                if (!settings.toldAdrenalinePick) {
+                    settings.toldAdrenalinePick = true;
+                    settings.save();
+                    ask(L("Pick the game in Adrenaline", "Escolha o jogo no Adrenaline"),
+                        L("To start a PSP game directly, EXP VITA uses RetroFlow's Adrenaline "
+                          "launcher, which is not installed here. Adrenaline opens instead: "
+                          "choose the game in its menu.",
+                          "Para abrir um jogo de PSP direto, o EXP VITA usa o lançador do "
+                          "Adrenaline do RetroFlow, que não está instalado aqui. O Adrenaline "
+                          "abre e você escolhe o jogo no menu dele."),
+                        {L("Open Adrenaline", "Abrir o Adrenaline"), L("Cancel", "Cancelar")},
+                        [this, system, game](int choice) {
+                            if (choice == 0) launchGame(system, game);
+                        });
+                    return;
+                }
+                error.clear();
+            }
+        }
         // For the shell plugin: this game was started from EXP VITA, so its
         // end brings EXP VITA back.
         fs::makeDirectories(platform::dataFolder());
         fs::writeFile(platform::dataFolder() + "/launch.flag", "1");
-        if (!platform::launchUri(library::launchUri(system, game), error)) {
+        if (!platform::launchUri(uri, error)) {
             fs::removeFile(platform::dataFolder() + "/launch.flag");
             tell(game.title, L("It could not be opened. ", "Não deu para abrir. ") + error, false);
             return;
@@ -2964,6 +3126,382 @@ struct App::State {
 
         drawHints({{confirmButton(), L("Play", "Jogar")},
                    {Button::Triangle, L("Options", "Opções")},
+                   {backButton(), L("Back", "Voltar")}});
+    }
+
+    // ------------------------------------------------------------ store
+
+    static const char *storeTabName(int tab)
+    {
+        switch (tab) {
+        case 0: return L("Popular", "Populares");
+        case 1: return L("Games", "Jogos");
+        case 2: return L("Ports", "Ports");
+        case 3: return L("Utilities", "Utilitários");
+        case 4: return L("Emulators", "Emuladores");
+        default: return "PSP";
+        }
+    }
+    static constexpr int StoreTabs = 6;
+
+    static void *storeLoop(void *self)
+    {
+        State &state = *static_cast<State *>(self);
+        const std::string folder = platform::dataFolder() + "/store";
+        fs::makeDirectories(folder);
+        std::vector<catalog::Entry> vita, pspApps;
+        std::string error;
+        bool cachedVita = false, cachedPsp = false;
+        const std::string ca = state.service.caFile();
+        const bool okVita = store::load(store::VitaListUrl, folder + "/apps.json", ca, vita, error, cachedVita);
+        store::load(store::PspListUrl, folder + "/psp_apps.json", ca, pspApps, error, cachedPsp);
+        std::lock_guard<std::mutex> lock(state.storeMutex);
+        state.storeVitaResult.swap(vita);
+        state.storePspResult.swap(pspApps);
+        state.storeErrorResult = okVita ? "" : error;
+        state.storeFromCache = cachedVita;
+        state.storeReady = true;
+        return nullptr;
+    }
+
+    void loadStore()
+    {
+        if (storeLoading) return;
+        if (storeThreadStarted) {
+            pthread_join(storeThread, nullptr);
+            storeThreadStarted = false;
+        }
+        if (!storeIcons) {
+            storeIcons.reset(new store::Icons(platform::dataFolder() + "/store/icons", service.caFile()));
+        }
+        storeLoading = true;
+        storeReady = false;
+        pthread_attr_t attributes;
+        pthread_attr_init(&attributes);
+        pthread_attr_setstacksize(&attributes, 512 * 1024);
+        storeThreadStarted = pthread_create(&storeThread, &attributes, storeLoop, this) == 0;
+        pthread_attr_destroy(&attributes);
+        if (!storeThreadStarted) storeLoading = false;
+    }
+
+    void takeStore()
+    {
+        if (!storeLoading) return;
+        std::lock_guard<std::mutex> lock(storeMutex);
+        if (!storeReady) return;
+        storeVita.swap(storeVitaResult);
+        storePsp.swap(storePspResult);
+        storeVitaResult.clear();
+        storePspResult.clear();
+        storeError = storeErrorResult;
+        storeLoading = false;
+        storeLoaded = true;
+        storeViewDirty = true;
+    }
+
+    const std::vector<catalog::Entry> &storeList() const { return storeTab == 5 ? storePsp : storeVita; }
+
+    void rebuildStoreView()
+    {
+        storeViewDirty = false;
+        storeView.clear();
+        const auto &list = storeList();
+        std::string needle = storeSearch;
+        for (char &c : needle) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        static const catalog::Type tabType[] = {catalog::Type::Other, catalog::Type::Game,
+                                                catalog::Type::Port, catalog::Type::Utility,
+                                                catalog::Type::Emulator};
+        for (size_t i = 0; i < list.size(); ++i) {
+            const catalog::Entry &e = list[i];
+            if (storeTab >= 1 && storeTab <= 4 && e.type != tabType[storeTab]) continue;
+            if (!needle.empty()) {
+                std::string hay = e.name + " " + e.author;
+                for (char &c : hay) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (hay.find(needle) == std::string::npos) continue;
+            }
+            storeView.push_back(static_cast<int>(i));
+        }
+        storeFocus = std::min(storeFocus, std::max(0, static_cast<int>(storeView.size()) - 1));
+    }
+
+    static const char *typeName(catalog::Type type)
+    {
+        switch (type) {
+        case catalog::Type::Game: return L("Game", "Jogo");
+        case catalog::Type::Port: return L("Port", "Port");
+        case catalog::Type::Utility: return L("Utility", "Utilitário");
+        case catalog::Type::Emulator: return L("Emulator", "Emulador");
+        default: return L("Homebrew", "Homebrew");
+        }
+    }
+
+    void storeDetails(const catalog::Entry &app, bool pspApp)
+    {
+        std::string body = app.author.empty() ? "" : std::string(L("By ", "Por ")) + app.author + "\n";
+        body += typeName(app.type);
+        if (!app.version.empty()) body += "  ·  " + app.version;
+        if (app.size) body += "  ·  " + sizeText(app.size);
+        body += "\n\n";
+        std::string about = app.description;
+        if (about.size() > 360) about = about.substr(0, 357) + "...";
+        body += about;
+        if (!pspApp && app.type == catalog::Type::Port) {
+            body += L("\n\nA port: it also needs the original game's files, which only you can supply.",
+                      "\n\nPort: também precisa dos arquivos do jogo original, que só você pode fornecer.");
+        } else if (!app.data.empty()) {
+            body += L("\n\nIt needs a data pack too: after installing, Auto Organize → Find data on GitHub.",
+                      "\n\nTambém precisa de um pacote de dados: depois de instalar, Auto Organizar → Buscar dados no GitHub.");
+        }
+        if (pspApp) {
+            body += L("\n\nGoes to ux0:pspemu/PSP/GAME, for Adrenaline.",
+                      "\n\nVai para ux0:pspemu/PSP/GAME, para o Adrenaline.");
+        }
+        const catalog::Entry copy = app;
+        ask(app.name, body, {L("Download and install", "Baixar e instalar"), L("Cancel", "Cancelar")},
+            [this, copy, pspApp](int choice) {
+                if (choice == 0) storeInstall(copy, pspApp);
+            },
+            "shopping-bag");
+    }
+
+    void storeInstall(const catalog::Entry &app, bool pspApp)
+    {
+        const std::string folder = platform::dataFolder() + "/store";
+        std::string ext = extOf(app.url.substr(0, app.url.find('?')));
+        if (ext.empty() || ext.size() > 4) ext = pspApp ? "zip" : "vpk";
+        const std::string file = folder + "/download." + ext;
+        const std::string caFile = service.caFile();
+        const std::string url = app.url;
+        const std::string name = app.name;
+        auto outcome = std::make_shared<std::string>(); // PSP: where it went
+        run(L("Downloading ", "Baixando ") + app.name,
+            [url, file, caFile, name, pspApp, outcome](Job &job) {
+                fs::makeDirectories(file.substr(0, file.find_last_of('/')));
+                std::string error;
+                if (!http::getToFile(url, file, caFile, job.cancel,
+                                     [&job, &name](uint64_t done, uint64_t total) {
+                                         platform::keepAwake();
+                                         job.progress(done, total, name);
+                                     },
+                                     error)) {
+                    job.message = job.cancel ? L("Stopped.", "Interrompido.") : error;
+                    fs::removeFile(file);
+                    return;
+                }
+                if (!pspApp) {
+                    job.ok = true;
+                    return;
+                }
+                // PSP homebrew: an EBOOT.PBP as it is, or an archive with
+                // one (or more) game folders.
+                const std::string gameRoot = platform::mainRoot() + "/pspemu/PSP/GAME";
+                const std::string fallback = store::safeName(name);
+                if (extOf(file) == "pbp") {
+                    fs::makeDirectories(gameRoot + "/" + fallback);
+                    std::string moveError;
+                    job.ok = fileops::move(file, gameRoot + "/" + fallback + "/EBOOT.PBP", moveError);
+                    if (!job.ok) job.message = moveError;
+                    *outcome = fallback;
+                    return;
+                }
+                archives::Listing listing;
+                if (!archives::read(file, archives::Scan::Full, listing, error)) {
+                    job.message = error.empty() ? L("Stopped.", "Interrompido.") : error;
+                    fs::removeFile(file);
+                    return;
+                }
+                std::vector<std::string> paths;
+                for (const archives::Entry &e : listing.entries) {
+                    if (!e.directory && !e.path.empty()) paths.push_back(e.path);
+                }
+                const auto folders = store::ebootFolders(paths);
+                if (folders.empty()) {
+                    job.message = L("No EBOOT.PBP in this download: it is not set up as a PSP homebrew.",
+                                    "Nenhum EBOOT.PBP neste download: não está no formato de homebrew de PSP.");
+                    fs::removeFile(file);
+                    return;
+                }
+                fs::makeDirectories(gameRoot);
+                ArchiveProgress observer(job, listing.totalSize);
+                archives::Options options;
+                options.existing = archives::Existing::Overwrite; // an update replaces the old files
+                options.place = [folders, fallback](const std::string &entry, bool directory) -> std::string {
+                    if (directory) return "";
+                    return store::pspPlace(folders, entry, fallback);
+                };
+                const auto result = archives::extract(file, listing, gameRoot + "/", options, observer);
+                fs::removeFile(file);
+                job.ok = result.ok;
+                job.message = result.cancelled ? L("Stopped.", "Interrompido.") : result.message;
+                const std::string first = store::pspPlace(folders, folders[0].empty() ? "EBOOT.PBP" : folders[0] + "/EBOOT.PBP", fallback);
+                *outcome = first.substr(0, first.find('/'));
+            },
+            [this, file, pspApp, outcome, name](Job &job) {
+                if (!job.ok) {
+                    tell(L("Not installed", "Não instalado"), job.message, false);
+                    return;
+                }
+                if (pspApp) {
+                    libraryScanned = false;
+                    tell(name,
+                         std::string(L("Installed in ux0:pspemu/PSP/GAME/", "Instalado em ux0:pspemu/PSP/GAME/")) +
+                             *outcome + L(". Open it in Adrenaline.", ". Abra pelo Adrenaline."),
+                         true);
+                    return;
+                }
+                installVpk(file); // the usual install, with its own check of the app
+            });
+    }
+
+    void storeInput()
+    {
+        takeStore();
+        if (pressed(backButton())) {
+            screen = Screen::Home;
+            return;
+        }
+        int nextTab = storeTab;
+        if (pressed(Button::L)) nextTab = (storeTab + StoreTabs - 1) % StoreTabs;
+        if (pressed(Button::R)) nextTab = (storeTab + 1) % StoreTabs;
+        if (nextTab != storeTab) {
+            storeTab = nextTab;
+            storeFocus = 0;
+            storeScroll = 0;
+            storeViewDirty = true;
+        }
+        if (storeViewDirty) rebuildStoreView();
+        const int count = static_cast<int>(storeView.size());
+        if (repeated(Button::Up) && storeFocus > 0) --storeFocus;
+        if (repeated(Button::Down) && storeFocus < count - 1) ++storeFocus;
+        if (repeated(Button::Left)) storeFocus = std::max(0, storeFocus - 8);
+        if (repeated(Button::Right)) storeFocus = std::min(std::max(0, count - 1), storeFocus + 8);
+        if (count > 0 && pressed(confirmButton())) {
+            storeDetails(storeList()[storeView[storeFocus]], storeTab == 5);
+            return;
+        }
+        if (pressed(Button::Triangle)) {
+            std::vector<MenuItem> items;
+            items.push_back({L("Search", "Buscar"), "search", true, [this] {
+                                 type(L("Search the store", "Buscar na loja"), storeSearch,
+                                      platform::Keyboard::Text, [this](const std::string &text) {
+                                          storeSearch = text;
+                                          storeFocus = 0;
+                                          storeScroll = 0;
+                                          storeViewDirty = true;
+                                      });
+                             }});
+            if (!storeSearch.empty()) {
+                items.push_back({L("Clear the search", "Limpar a busca"), "x", true, [this] {
+                                     storeSearch.clear();
+                                     storeViewDirty = true;
+                                 }});
+            }
+            items.push_back({L("Refresh the catalog", "Atualizar o catálogo"), "refresh-cw",
+                             !storeLoading, [this] { loadStore(); }});
+            openMenu(L("Store", "Loja"), items);
+        }
+    }
+
+    void drawStore()
+    {
+        takeStore();
+        if (storeViewDirty && storeLoaded) rebuildStoreView();
+        std::string title = L("Store", "Loja");
+        if (!storeSearch.empty()) title += "  ·  “" + storeSearch + "”";
+        drawTopBar(title);
+
+        // Tabs, L and R.
+        float tx = 60;
+        for (int i = 0; i < StoreTabs; ++i) {
+            const std::string name = storeTabName(i);
+            const float w = g.textWidth(name, BodyStrong) + 30;
+            const bool on = i == storeTab;
+            g.round(tx, 60, w, 34, 17, on ? rgb(255, 255, 255) : rgb(255, 255, 255, 26));
+            g.text(name, tx + w / 2, 66, BodyStrong, on ? rgb(10, 20, 40) : pal::Muted, Align::Center);
+            hit(tx, 58, w, 38, [this, i] {
+                if (storeTab != i) {
+                    storeTab = i;
+                    storeFocus = 0;
+                    storeScroll = 0;
+                    storeViewDirty = true;
+                }
+            });
+            tx += w + 8;
+        }
+        drawGlyph(Button::L, 26, 66);
+        drawGlyph(Button::R, tx + 6, 66);
+
+        const int count = static_cast<int>(storeView.size());
+        if (!storeLoaded) {
+            g.text(L("Reading the catalog…", "Lendo o catálogo…"), 44, ListTop + 20, Body, pal::Muted);
+        } else if (count == 0) {
+            g.icon("shopping-bag", 44, ListTop + 20, 40, pal::Faint);
+            g.paragraph(!storeError.empty() && storeVita.empty()
+                            ? std::string(L("The catalog could not be read. Check the Wi-Fi and press △ → Refresh. (",
+                                            "Não deu para ler o catálogo. Confira o Wi-Fi e aperte △ → Atualizar. (")) +
+                                  storeError + ")"
+                            : std::string(L("Nothing here.", "Nada aqui.")),
+                        100, ListTop + 24, Body, pal::Muted, 460, 4);
+        }
+        const auto &list = storeList();
+        drawList(count, storeFocus, storeScroll, 28, ListTop, 568, ListBottom - ListTop,
+                 [this, &list](int i, float x, float y, float w, bool focused) {
+                     const catalog::Entry &app = list[storeView[i]];
+                     const std::string iconFile = storeIcons ? storeIcons->file(app.icon) : "";
+                     int iw = 0, ih = 0;
+                     SDL_Texture *icon = iconFile.empty() ? nullptr : g.picture(iconFile, 64, iw, ih);
+                     if (icon != nullptr) {
+                         g.drawPicture(icon, x + 10, y + 6, 34, 34);
+                     } else {
+                         g.icon(storeTab == 5 ? "gamepad-2" : "package", x + 15, y + 11, 24,
+                                focused ? pal::Text : pal::Muted);
+                     }
+                     g.text(app.name, x + 54, y + 5, focused ? BodyStrong : Body, pal::Text,
+                            Align::Left, int(w - 160));
+                     g.text(app.author, x + 54, y + 27, Tiny, pal::Faint, Align::Left, int(w - 160));
+                     const bool installed = storeTab != 5 && !app.titleId.empty() && installedNow(app.titleId);
+                     g.text(installed ? std::string(L("Installed", "Instalado"))
+                                      : (app.size ? sizeText(app.size) : std::string()),
+                            x + w - 14, y + 14, Small, installed ? pal::Good : pal::Muted, Align::Right);
+                 });
+        // Details.
+        const float cx = 620, cw = 312;
+        card(cx, ListTop, cw, ListBottom - ListTop);
+        if (count > 0) {
+            const catalog::Entry &app = list[storeView[storeFocus]];
+            const float px = cx + 22, pw = cw - 44;
+            float py = ListTop + 22;
+            const std::string iconFile = storeIcons ? storeIcons->file(app.icon) : "";
+            int iw = 0, ih = 0;
+            SDL_Texture *icon = iconFile.empty() ? nullptr : g.picture(iconFile, 128, iw, ih);
+            if (icon != nullptr) {
+                g.drawPicture(icon, px, py, 72, 72);
+            } else {
+                g.icon(storeTab == 5 ? "gamepad-2" : "package", px, py + 8, 56, pal::Accent);
+            }
+            py += 86;
+            py += g.paragraph(app.name, px, py, Heading, pal::Text, int(pw), 2, 1.2f) + 4;
+            g.text(app.author, px, py, Small, pal::Muted, Align::Left, int(pw));
+            py += 26;
+            const std::pair<std::string, std::string> facts[] = {
+                {L("Type", "Tipo"), typeName(app.type)},
+                {L("Version", "Versão"), app.version},
+                {L("Size", "Tamanho"), app.size ? sizeText(app.size) : "-"},
+            };
+            for (const auto &f : facts) {
+                g.text(f.first, px, py, Small, pal::Faint);
+                g.text(f.second, px + pw, py, Small, pal::Text, Align::Right, int(pw - 80));
+                py += 24;
+            }
+            py += 6;
+            g.paragraph(app.description, px, py, Small, pal::Muted, int(pw), 5);
+        }
+        if (storeLoaded && storeFromCache) {
+            g.text(L("Offline: the catalog saved last time", "Sem conexão: catálogo salvo da última vez"),
+                   30, ListBottom + 2, Tiny, pal::Warn);
+        }
+        drawHints({{confirmButton(), L("Install", "Instalar")},
+                   {Button::Triangle, L("Search", "Buscar")},
                    {backButton(), L("Back", "Voltar")}});
     }
 
@@ -3826,6 +4364,7 @@ struct App::State {
             switch (screen) {
             case Screen::Home: homeInput(); break;
             case Screen::Games: gamesInput(); break;
+            case Screen::Store: storeInput(); break;
             case Screen::Files: filesInput(); break;
             case Screen::Downloads: downloadsInput(); break;
             case Screen::Receive:
@@ -3844,6 +4383,7 @@ struct App::State {
         switch (screen) {
         case Screen::Home: drawHome(); break;
         case Screen::Games: drawGames(); break;
+        case Screen::Store: drawStore(); break;
         case Screen::Files: drawFiles(); break;
         case Screen::Downloads: drawDownloads(); break;
         case Screen::Receive: drawReceive(); break;
@@ -3879,7 +4419,7 @@ void App::openScreen(const std::string &name)
         Screen screen;
     } screens[] = {{"home", Screen::Home},         {"files", Screen::Files},
                    {"downloads", Screen::Downloads}, {"receive", Screen::Receive},
-                   {"install", Screen::Install},   {"games", Screen::Games},   {"organize", Screen::Organize},
+                   {"install", Screen::Install},   {"games", Screen::Games}, {"store", Screen::Store},   {"organize", Screen::Organize},
                    {"settings", Screen::Settings}, {"about", Screen::About}};
     for (const auto &s : screens) {
         if (name == s.name) {

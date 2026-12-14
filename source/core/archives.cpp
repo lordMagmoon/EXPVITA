@@ -6,6 +6,7 @@
 #include <archive_entry.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -16,7 +17,8 @@
 namespace archives {
 namespace {
 
-constexpr size_t BlockSize = 256 * 1024;
+// Reads of 1 MB: the Vita's memory card is much faster with big requests.
+constexpr size_t BlockSize = 1024 * 1024;
 // How often a damaged tar may ask to look for the next header in a row.
 constexpr int MaxRetries = 100;
 
@@ -55,6 +57,66 @@ std::string describe(struct archive *handle)
     return text;
 }
 
+} // namespace
+
+std::vector<std::string> volumes(const std::string &path)
+{
+    std::vector<std::string> parts{path};
+    std::string lower = path;
+    for (char &c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const auto endsWith = [&lower](const std::string &tail) {
+        return lower.size() > tail.size() && lower.compare(lower.size() - tail.size(), tail.size(), tail) == 0;
+    };
+    const auto exists = [](const std::string &file) {
+        struct stat info;
+        return stat(file.c_str(), &info) == 0 && S_ISREG(info.st_mode);
+    };
+    // name.part1.rar, name.part01.rar, ...: the same width of digits.
+    const size_t part = lower.rfind(".part");
+    if (endsWith(".rar") && part != std::string::npos) {
+        const std::string digits = path.substr(part + 5, path.size() - 4 - (part + 5));
+        if (!digits.empty() && digits.find_first_not_of("0123456789") == std::string::npos &&
+            std::stoul(digits) == 1) {
+            const std::string head = path.substr(0, part + 5), tail = path.substr(path.size() - 4);
+            for (unsigned n = 2; n < 1000; ++n) {
+                std::string number = std::to_string(n);
+                if (number.size() < digits.size()) number.insert(0, digits.size() - number.size(), '0');
+                const std::string next = head + number + tail;
+                if (!exists(next)) break;
+                parts.push_back(next);
+            }
+            return parts;
+        }
+    }
+    // name.rar, name.r00, name.r01, ... (the older way)
+    if (endsWith(".rar")) {
+        const std::string head = path.substr(0, path.size() - 4);
+        const char r = path[path.size() - 3]; // keeps the case: .rar or .RAR
+        for (unsigned n = 0; n < 100; ++n) {
+            char suffix[8];
+            std::snprintf(suffix, sizeof(suffix), ".%c%02u", r, n);
+            const std::string next = head + suffix;
+            if (!exists(next)) break;
+            parts.push_back(next);
+        }
+        return parts;
+    }
+    // name.7z.001, name.7z.002, ...: a file cut in pieces.
+    if (endsWith(".001")) {
+        const std::string head = path.substr(0, path.size() - 4);
+        for (unsigned n = 2; n < 1000; ++n) {
+            char suffix[8];
+            std::snprintf(suffix, sizeof(suffix), ".%03u", n);
+            const std::string next = head + suffix;
+            if (!exists(next)) break;
+            parts.push_back(next);
+        }
+    }
+    return parts;
+}
+
+namespace {
+
 Handle open(const std::string &path, std::string &error)
 {
     Handle handle(archive_read_new());
@@ -69,8 +131,19 @@ Handle open(const std::string &path, std::string &error)
     archive_read_support_filter_xz(raw);
     archive_read_support_filter_lzma(raw);
     archive_read_support_filter_zstd(raw);
-    if (archive_read_open_filename(raw, path.c_str(), BlockSize) !=
-        ARCHIVE_OK) {
+    // An archive split in parts (game.part1.rar, game.r00, game.7z.001)
+    // is read as one, every part in order.
+    const std::vector<std::string> parts = volumes(path);
+    int opened;
+    if (parts.size() > 1) {
+        std::vector<const char *> names;
+        for (const std::string &part : parts) names.push_back(part.c_str());
+        names.push_back(nullptr);
+        opened = archive_read_open_filenames(raw, names.data(), BlockSize);
+    } else {
+        opened = archive_read_open_filename(raw, path.c_str(), BlockSize);
+    }
+    if (opened != ARCHIVE_OK) {
         error = describe(raw);
         return nullptr;
     }

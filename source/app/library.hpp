@@ -13,12 +13,12 @@
 
 namespace library {
 
-enum class Kind { Vita, Homebrew, RetroArch };
+enum class Kind { Vita, Homebrew, RetroArch, Psp };
 
 struct Game {
     std::string title;
     std::string titleId; // Vita and homebrew
-    std::string path;    // the ROM, for RetroArch
+    std::string path;    // the ROM (RetroArch) or the ISO/CSO/PBP (PSP, PS1)
     std::string cover;   // a picture to show, "" when there is none
     // Where RetroFlow keeps this game's cover, and where it downloads it
     // from (jimbob4000/hexflow-covers). coverUrl is "" when there is no
@@ -40,6 +40,9 @@ struct Places {
     std::string ux0;     // "ux0:" on the Vita, a folder on a PC
     std::string ur0;     // where LiveArea keeps app icons (ur0:appmeta)
     std::string ownTitleId = "EXPV00001";
+    // Folders with Adrenaline's games (ISO/, PSP/GAME/): ux0:pspemu by
+    // default, uma0:pspemu too when there is a second card.
+    std::vector<std::string> pspemu;
 };
 
 // Every system with at least one game, Vita and homebrew first.
@@ -55,6 +58,11 @@ constexpr const char *CoversBase =
 // Percent-encodes a file name for a URL path ("Chrono Trigger (USA)" ->
 // "Chrono%20Trigger%20%28USA%29").
 std::string urlName(const std::string &name);
+
+// Adrenaline, and RetroFlow's launcher for it, which boots one PSP/PS1 game
+// directly (EXP VITA writes its boot.bin first; see psp.hpp).
+constexpr const char *AdrenalineTitleId = "PSPEMUCFW";
+constexpr const char *PspLauncherTitleId = "RETROLNCR";
 
 // The title ID of RetroArch on the Vita, which RetroArch games need.
 constexpr const char *RetroArchTitleId = "RETROVITA";

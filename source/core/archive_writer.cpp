@@ -16,7 +16,7 @@
 namespace archives {
 namespace {
 
-constexpr size_t PieceSize = 256 * 1024;
+constexpr size_t PieceSize = 1024 * 1024; // big writes: faster on the Vita's card
 // FAT32's limit, less one byte.
 constexpr uint64_t MaxFileSize = 0xffffffffull;
 

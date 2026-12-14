@@ -42,7 +42,7 @@ jobs:
       - name: Install libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libcurl4-openssl-dev libarchive-dev libzstd-dev \
+          sudo apt-get install -y libcurl4-openssl-dev libssl-dev libarchive-dev libzstd-dev \
             libsdl2-dev libsdl2-ttf-dev
       - name: Build
         run: make -f Makefile.host -j"$(nproc)"

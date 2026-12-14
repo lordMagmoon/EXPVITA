@@ -72,6 +72,11 @@ Result extract(const std::string &path, const Listing &listing,
                const std::string &folder, const Options &options,
                Observer &observer);
 
+// Every part of an archive split in pieces, in order, starting with path:
+// name.part1.rar + name.part2.rar..., name.rar + name.r00..., or
+// name.7z.001 + name.7z.002.... Just path when it is whole.
+std::vector<std::string> volumes(const std::string &path);
+
 // Whether a RAR's header marks it solid, from its first bytes. Solid RARs
 // decompress everything before an entry to reach it.
 bool solidRar(const unsigned char *data, size_t size);

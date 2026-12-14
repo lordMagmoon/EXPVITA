@@ -29,6 +29,10 @@ struct Entry {
     std::string source;  // "https://github.com/owner/repo" for GitHub projects
     std::string data;    // the data pack's URL, "" for none
     uint64_t dataSize = 0;
+    // Shown in the store (VitaHomebrewDB has them all; NeoVitaDB most).
+    std::string id, author, version, description, url, icon, date;
+    uint64_t size = 0;
+    uint64_t downloads = 0;
 };
 
 // Reads vita.json: an array of flat objects whose values are all strings.

@@ -2,6 +2,7 @@
 
 #include "file_ops.hpp"
 #include "fs_util.hpp"
+#include "psp.hpp"
 #include "sfo.hpp"
 #include "text.hpp"
 
@@ -100,6 +101,64 @@ bool byTitle(const Game &a, const Game &b)
 
 } // namespace
 
+namespace {
+
+std::string fileName(const std::string &path)
+{
+    const size_t slash = path.find_last_of('/');
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+struct PspMeta {
+    std::string title, id, category, icon; // icon: a saved PNG's path
+};
+
+// What is inside a PSP/PS1 game file, read once and kept in cache (a few
+// lines of text and the icon), keyed by its path and size: reading a disc
+// image on the memory card on every scan would be slow.
+PspMeta pspMeta(const std::string &path, const std::string &cache)
+{
+    PspMeta meta;
+    std::string key;
+    for (char c : path) key += std::isalnum(static_cast<unsigned char>(c)) ? c : '_';
+    bool ok = false;
+    int64_t size = 0;
+    const std::string parent = path.substr(0, path.find_last_of('/'));
+    for (const fs::Entry &e : fs::listEntries(parent, &ok, true, false)) {
+        if (e.name == fileName(path)) size = e.size;
+    }
+    key += "_" + std::to_string(size);
+    const std::string text = cache + "/" + key + ".txt", icon = cache + "/" + key + "-icon0.png";
+    std::string saved;
+    if (fs::readFile(text, saved)) {
+        std::vector<std::string> lines;
+        size_t start = 0;
+        while (start <= saved.size()) {
+            const size_t end = saved.find('\n', start);
+            lines.push_back(saved.substr(start, end == std::string::npos ? std::string::npos : end - start));
+            if (end == std::string::npos) break;
+            start = end + 1;
+        }
+        lines.resize(3);
+        meta.title = lines[0];
+        meta.id = lines[1];
+        meta.category = lines[2];
+        if (fs::fileExists(icon)) meta.icon = icon;
+        return meta;
+    }
+    psp::Info info;
+    psp::read(path, info); // when it cannot be read, the file name is the title
+    fs::makeDirectories(cache);
+    fs::writeFile(text, info.title + "\n" + info.id + "\n" + info.category);
+    if (!info.icon.empty() && fs::writeFile(icon, info.icon)) meta.icon = icon;
+    meta.title = info.title;
+    meta.id = info.id;
+    meta.category = info.category;
+    return meta;
+}
+
+} // namespace
+
 std::vector<System> scan(const Places &places, const std::atomic<bool> *cancel)
 {
     const auto stopped = [cancel] { return cancel != nullptr && cancel->load(); };
@@ -149,9 +208,65 @@ std::vector<System> scan(const Places &places, const std::atomic<bool> *cancel)
         }
     }
 
+    const std::string covers = places.ux0 + "/data/RetroFlow/COVERS/";
+
+    // PSP and PS1 games for Adrenaline: ISO/CSO images in pspemu/ISO (and
+    // one folder down), EBOOT.PBP folders in pspemu/PSP/GAME. Their name,
+    // ID and icon come from inside the file, read once and kept.
+    if (fs::fileExists(places.ux0 + "/app/" + AdrenalineTitleId + "/eboot.bin")) {
+        System pspSystem{"PSP", "PSP", "Sony - PlayStation Portable", "", Kind::Psp, {}};
+        System ps1System{"PS1_ADRENALINE", "PS1 (Adrenaline)", "Sony - PlayStation", "", Kind::Psp, {}};
+        const std::string cache = places.ux0 + "/data/EXPVITA/psp";
+        std::vector<std::string> files;
+        const std::vector<std::string> roots =
+            places.pspemu.empty() ? std::vector<std::string>{places.ux0 + "/pspemu"} : places.pspemu;
+        for (const std::string &root : roots) {
+            bool listed = false;
+            for (const fs::Entry &e : fs::listEntries(root + "/ISO", &listed, false, false)) {
+                const std::string path = root + "/ISO/" + e.name;
+                if (!e.folder) {
+                    if (psp::isGameFile(e.name)) files.push_back(path);
+                    continue;
+                }
+                bool inner = false;
+                for (const fs::Entry &f : fs::listEntries(path, &inner, false, false)) {
+                    if (!f.folder && psp::isGameFile(f.name)) files.push_back(path + "/" + f.name);
+                }
+            }
+            for (const fs::Entry &e : fs::listEntries(root + "/PSP/GAME", &listed, false, false)) {
+                const std::string eboot = root + "/PSP/GAME/" + e.name + "/EBOOT.PBP";
+                if (e.folder && fs::fileExists(eboot)) files.push_back(eboot);
+            }
+        }
+        for (const std::string &path : files) {
+            if (stopped()) {
+                return systems;
+            }
+            const PspMeta meta = pspMeta(path, cache);
+            Game game;
+            game.path = path;
+            game.titleId = meta.id;
+            game.title = !meta.title.empty() ? meta.title : stem(fileName(path));
+            const bool ps1 = meta.category == "ME";
+            System &target = ps1 ? ps1System : pspSystem;
+            const std::string folder = covers + target.folder + "/";
+            game.coverFile = folder + (meta.id.empty() ? game.title : meta.id) + ".png";
+            if (!meta.id.empty()) {
+                game.coverUrl = std::string(CoversBase) + (ps1 ? "PS1/" : "PSP/") + meta.id + ".png";
+            }
+            game.cover = firstExisting({game.coverFile, folder + game.title + ".png", meta.icon});
+            target.games.push_back(game);
+        }
+        for (System *s : {&pspSystem, &ps1System}) {
+            if (!s->games.empty()) {
+                std::sort(s->games.begin(), s->games.end(), byTitle);
+                systems.push_back(*s);
+            }
+        }
+    }
+
     // RetroArch systems, from RetroFlow's folders.
     const std::string roms = places.ux0 + "/data/RetroFlow/ROMS/";
-    const std::string covers = places.ux0 + "/data/RetroFlow/COVERS/";
     for (const Known &known : Systems) {
         if (stopped()) {
             return systems;
@@ -200,6 +315,9 @@ std::string urlName(const std::string &name)
 
 std::string launchUri(const System &system, const Game &game)
 {
+    if (system.kind == Kind::Psp) {
+        return std::string("psgm:play?titleid=") + PspLauncherTitleId;
+    }
     if (system.kind != Kind::RetroArch) {
         return "psgm:play?titleid=" + game.titleId;
     }

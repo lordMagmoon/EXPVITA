@@ -10,7 +10,9 @@
 
 | Tela | O que faz |
 |---|---|
-| **Jogos** | Launcher: seus jogos de Vita e homebrews instalados, e os sistemas do **RetroArch** com ROMs nas pastas do RetroFlow (`ux0:data/RetroFlow/ROMS/<sistema>`), com as capas de `ux0:data/RetroFlow/COVERS/<sistema>`. L/R troca de sistema, ✕ abre o jogo (pelo RetroArch, igual ao RetroFlow). △ → **Baixar capas** (do jogo, do sistema ou de todos): baixa só as que faltam, da mesma fonte do RetroFlow ([hexflow-covers](https://github.com/jimbob4000/hexflow-covers)), e salva nas pastas do RetroFlow. Jogos de Vita e homebrew são achados pelo Title ID; ROMs, pelo nome do arquivo, que precisa ser o nome oficial (ex.: `Super Mario World (USA).sfc`). |
+| **Jogos** | Launcher: seus jogos de Vita e homebrews instalados, jogos de **PSP e PS1** do Adrenaline (ISO/CSO/ZSO/DAX em `ux0:pspemu/ISO`, EBOOT.PBP em `ux0:pspemu/PSP/GAME`, também no `uma0:`; nome e ícone lidos de dentro do jogo) e os sistemas do **RetroArch** com ROMs nas pastas do RetroFlow (`ux0:data/RetroFlow/ROMS/<sistema>`). L/R troca de sistema, ✕ abre o jogo. PSP/PS1 abrem direto pelo lançador de Adrenaline do RetroFlow (RETROLNCR); sem ele, o Adrenaline abre e você escolhe o jogo lá. △ → **Baixar capas**: só as que faltam, da mesma fonte do RetroFlow ([hexflow-covers](https://github.com/jimbob4000/hexflow-covers)). Vita, PSP e PS1 pelo ID do jogo; ROMs pelo nome do arquivo, que precisa ser o nome oficial (ex.: `Super Mario World (USA).sfc`). |
+| **Loja** | Homebrews de Vita e PSP do [VitaHomebrewDB](https://github.com/DrDecki/VitaHomebrewDB) (sucessor do VitaDB), por popularidade, com abas (Populares, Jogos, Ports, Utilitários, Emuladores, PSP) e busca. ✕ baixa do GitHub do autor e instala: VPKs pelo instalador do EXP VITA; homebrews de PSP em `ux0:pspemu/PSP/GAME`. Só homebrews: nada de jogos comerciais. |
+| **Descompactar** | Em Arquivos, △ num ZIP/7z/RAR: **Extrair aqui** ou **Extrair jogos de PSP (ISO/CSO)**, que tira só as imagens de jogo direto para `ux0:pspemu/ISO` e oferece apagar o compactado. Aceita arquivos em partes (`.part1.rar`, `.r00`, `.7z.001`). Dica: ISOs convertidos para **CSO** no PC ficam menores, chegam mais rápido e o Adrenaline abre sem descompactar. |
 | **Arquivos** | Navega por todas as partições (ux0, ur0, uma0, imc0…). Copiar, recortar, colar, renomear, apagar, nova pasta, marcar vários (□), propriedades, extrair ZIP/7z/RAR e instalar VPK. Partições do sistema (vs0, os0…) ficam só leitura. |
 | **Receber** | Mostra o endereço (só o IP, quando o Vita aceita a porta 80) e um QR code. No navegador do PC ou celular: arraste arquivos para a página, navegue no cartão, baixe, mova, apague, edite texto, e mande instalar VPKs. |
 | **Downloads** | Digite um link no teclado do Vita (□) ou cole na página. Fila, download em até 4 conexões com retomada e **histórico** salvo. |
@@ -24,7 +26,14 @@ A tela da frente funciona em todo o app: um toque num item faz o mesmo que levar
 
 ### Abrir ao ligar o Vita (launcher)
 
-Usa o plugin **AutoBoot** (Rinnegatamante). Instale uma vez pelo **AutoPlugin 2 → Extras → AutoBoot** e reinicie. Depois, em Ajustes → Abrir ao ligar o Vita, o EXP VITA grava só o `ux0:data/AutoBoot/boot.cfg` (o `config.txt` do taiHEN nunca é alterado). Desligar devolve o app que estava antes.
+Em Ajustes → **Abrir ao ligar o Vita**, o EXP VITA instala o plugin dele (`expvita_ps.suprx`, adaptado do plugin do [VitaOS](https://github.com/hotdog-face/VitaOS)). A partir do reinício:
+
+- o Vita liga no EXP VITA (uns 15 s depois da tela inicial do sistema);
+- um jogo aberto pelo EXP VITA **volta para o EXP VITA quando termina**.
+
+Cuidados na instalação: é um plugin de usuário (`*main`), nunca de kernel; o EXP VITA edita o `config.txt` que o taiHEN realmente lê (`ux0:tai` antes de `ur0:tai`), acrescenta só uma linha, guarda o original como `config.txt.before-expvita` e nunca deixa o Vita sem config durante a troca. Desligar tira a linha de volta.
+
+**Se o Vita ligar com problema:** segure **L** ao ligar — isso pula todos os plugins naquela inicialização. O registro do que o plugin fez fica em `ux0:data/EXPVITA/boot.log`.
 
 Interface no estilo PS4/PS5, em português ou inglês conforme o idioma do Vita.
 

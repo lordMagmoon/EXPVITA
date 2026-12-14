@@ -33,3 +33,10 @@ this plugin reads.
 NeoVitaDB Catalog (robin994), which carries on VitaDB (Rinnegatamante) — the
 homebrew list Auto Organize looks up for missing data packs. Packs are
 downloaded from each homebrew author's own GitHub releases.
+
+VitaOS (Mitchell Vizensky, GPLv3, github.com/hotdog-face/VitaOS) — the shell
+plugin (plugin/expvita_ps.c) and its safe installer (shellplugin.cpp), the
+PSP disc reader (psp.cpp) and the RETROLNCR launch are adapted from it.
+VitaHomebrewDB (DrDecki, MIT) — the store's catalog and icons.
+RetroFlow (jimbob4000) — its Adrenaline launcher (RETROLNCR) starts PSP/PS1
+games; EXP VITA writes its boot.bin the way RetroFlow does.
