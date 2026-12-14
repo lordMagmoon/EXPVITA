@@ -14,6 +14,8 @@ jobs:
     container: vitasdk/vitasdk:latest
     steps:
       - uses: actions/checkout@v4
+      - name: OpenSSL version in the SDK
+        run: grep -h "define OPENSSL_VERSION_TEXT" "$VITASDK"/arm-vita-eabi/include/openssl/opensslv.h || true
       - name: Build
         run: |
           cmake -B build-vita -DCMAKE_BUILD_TYPE=Release

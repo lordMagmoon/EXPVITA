@@ -5,6 +5,7 @@
 #include "gfx.hpp"
 #include "platform.hpp"
 #include "service.hpp"
+#include "ssl_threads.hpp"
 
 #include <SDL2/SDL.h>
 #include <curl/curl.h>
@@ -28,6 +29,7 @@ int main()
     scePowerSetGpuClockFrequency(222);
     scePowerSetGpuXbarClockFrequency(166);
     platform::init("");
+    net::initSslThreads(); // before any thread
     curl_global_init(CURL_GLOBAL_DEFAULT);
 
     SDL_Init(SDL_INIT_VIDEO);
