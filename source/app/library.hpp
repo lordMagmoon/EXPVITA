@@ -48,6 +48,10 @@ struct Places {
 // Every system with at least one game, Vita and homebrew first.
 std::vector<System> scan(const Places &places, const std::atomic<bool> *cancel = nullptr);
 
+// The name a game is remembered by (recent, collections): "id:PCSE00001" for
+// apps installed on the Vita, "path:<file>" for the rest.
+std::string keyOf(const System &system, const Game &game);
+
 // The URI that opens a game ("psgm:play?titleid=...").
 std::string launchUri(const System &system, const Game &game);
 

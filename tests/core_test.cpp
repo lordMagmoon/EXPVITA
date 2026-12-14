@@ -6,6 +6,11 @@
 #include "archives.hpp"
 #include "autoboot.hpp"
 #include "catalog.hpp"
+#include "alive.hpp"
+#include "collections.hpp"
+#include "requirements.hpp"
+#include "saves.hpp"
+#include "tweaks.hpp"
 #include "shellplugin.hpp"
 #include "psp.hpp"
 #include "store.hpp"
@@ -483,6 +488,199 @@ int main(int argc, char **argv)
                   apps.size() == 1 && apps[0].author == "Autor" && apps[0].size == 123 &&
                   apps[0].downloads == 45 && apps[0].icon == "abc.png",
               "loja: campos do VitaHomebrewDB lidos");
+    }
+
+
+    // Loja: o catálogo do PS Vita Alive e os três catálogos juntos.
+    {
+        const std::string authors = R"([{"id":"theflow","n":"TheFloW"},{"id":"rinne","n":"Rinnegatamante"}])";
+        const std::string text = R"([
+          {"id":"vitashell","tid":"VITASHELL","n":"VitaShell","d":"Shell.","aids":["theflow"],"cid":"utilities","sids":["file-manager","other"],
+           "req":"Not specified","v":"v.2.02","vd":"2020-01-19","sz":1889776,"st":"Legacy","ic":"https://archive.org/download/a/icon0.png",
+           "l":[{"t":"Official Website","u":"https://github.com/TheOfficialFloW/VitaShell/releases"},{"t":"Download","n":"VPK","u":"https://archive.org/download/a/vitashell.vpk","rec":true}],
+           "su":"https://github.com/TheOfficialFloW/VitaShell"},
+          {"id":"xash","tid":"XASH10000","n":"Xash3D","d":"Half-Life port, with \"quotes\" and [brackets].","aids":["rinne","nobody"],"cid":"ports","sids":["fps"],
+           "req":"- kubridge and fd_fix in *KERNEL.\n- libshacccg.suprx extracted.\n- Copy the valve folder to ux0:data/xash3d/valve.","v":"1.0","sz":5,"st":"Verified",
+           "l":[{"t":"Download","u":"https://archive.org/download/x/xash.vpk"}]},
+          {"id":"pkgj","tid":"PKGJ00000","n":"PKGj","cid":"utilities","l":[{"t":"Download","u":"https://archive.org/download/p/pkgj.vpk","rec":true}]}
+        ])";
+        std::vector<catalog::Entry> aliveApps;
+        const auto names = alive::parseAuthors(authors);
+        check(names.size() == 2 && names.at("theflow") == "TheFloW", "PSVitaAlive: autores lidos");
+        check(alive::parse(text, names, aliveApps) && aliveApps.size() == 3,
+              "PSVitaAlive: catálogo lido item por item");
+        if (aliveApps.size() == 3) {
+            const catalog::Entry &shell = aliveApps[0], &xash = aliveApps[1];
+            check(shell.author == "TheFloW" && shell.type == catalog::Type::Utility &&
+                      shell.url == "https://archive.org/download/a/vitashell.vpk" &&
+                      shell.requirements.empty() && shell.genres == "file-manager" && shell.size == 1889776,
+                  "PSVitaAlive: link recomendado, autor, gênero e tamanho");
+            check(xash.type == catalog::Type::Port && xash.author == "Rinnegatamante, nobody" &&
+                      xash.requirements.find("kubridge") != std::string::npos,
+                  "PSVitaAlive: port com requisitos");
+        }
+        std::vector<catalog::Entry> filtered;
+        check(store::read(store::Source::PSVitaAlive, text, filtered) && filtered.size() == 2 &&
+                  filtered[0].sources == "PSVitaAlive",
+              "loja: PKGj (jogos comerciais) fica de fora");
+        std::vector<catalog::Entry> vhdb;
+        check(store::read(store::Source::VitaHomebrewDB,
+                          R"([{"name":"VitaShell","titleid":"VITASHELL","version":"2.02","url":"https://github.com/TheOfficialFloW/VitaShell/releases/download/v2.02/VitaShell.vpk","icon":"vs.png","downloads":"900","type":"4"},
+                              {"name":"Só aqui","titleid":"ONLYHERE1","version":"1","url":"https://github.com/a/b/releases/download/1/x.vpk","downloads":"5","type":"1"}])",
+                          vhdb) && vhdb.size() == 2 &&
+                  vhdb[0].icon == std::string(store::IconBase) + "vs.png",
+              "loja: ícone do VitaHomebrewDB vira endereço completo");
+        const auto merged = store::merge({vhdb, filtered});
+        check(merged.size() == 3, "loja: o mesmo app nos dois catálogos aparece uma vez só");
+        if (merged.size() == 3) {
+            const catalog::Entry &vs = merged[0];
+            check(vs.name == "VitaShell" && vs.url.find("github.com") != std::string::npos &&
+                      vs.downloads == 900 && vs.sources == "VitaHomebrewDB · PSVitaAlive" &&
+                      vs.genres == "file-manager" && vs.author == "theflow",
+                  "loja: mesma versão prefere o GitHub ao espelho, e junta os campos (" + vs.url + "|" + vs.sources + "|" + vs.genres + "|" + vs.author + "|" + std::to_string(vs.downloads) + ")");
+        }
+        catalog::Entry older, newer;
+        older.name = newer.name = "App";
+        older.version = "1.9";
+        older.url = "https://github.com/o/a/1.vpk";
+        newer.version = "v1.10";
+        newer.url = "https://archive.org/download/a/2.vpk";
+        const auto pick = store::merge({{older}, {newer}});
+        check(pick.size() == 1 && pick[0].url == newer.url && pick[0].version == "v1.10",
+              "loja: versão mais nova vence, mesmo no espelho");
+        check(store::compareVersions("v.2.02", "2.2") == 0 && store::compareVersions("1.10", "1.9") > 0 &&
+                  store::compareVersions("", "0.1") < 0,
+              "loja: comparação de versões");
+        check(store::Icons::localName("https://x/a.png") != store::Icons::localName("https://x/b.png") &&
+                  store::Icons::localName("https://x/a.png").size() == 24,
+              "loja: ícone guardado com nome feito do endereço");
+    }
+
+    // Requisitos dos ports: plugins no config do taiHEN, libshacccg e pastas.
+    {
+        const std::string config = "# comentário\n*KERNEL\nur0:tai/kubridge.skprx\n# ur0:tai/fd_fix.skprx\n*main\nur0:tai/henkaku.suprx\n";
+        const auto plugins = requirements::enabledPlugins(config);
+        check(plugins.count("kubridge.skprx") == 1 && plugins.count("fd_fix.skprx") == 0 &&
+                  plugins.count("henkaku.suprx") == 1,
+              "requisitos: plugins ativos do config (comentados não contam)");
+        const std::string req = "- kubridge and fd_fix in *KERNEL.\n- libshacccg.suprx extracted.\n"
+                                "- Copy the valve folder to ux0:data/xash3d/valve.\n- Not a DMRx thing.";
+        const auto items = requirements::check(req, plugins, "ur0:", [](const std::string &path) {
+            return path == "ur0:/data/libshacccg.suprx" || path == "ux0:data/xash3d/valve";
+        });
+        std::string seen;
+        for (const auto &item : items) seen += item.label + (item.present ? "+" : "-") + " ";
+        check(seen == "kubridge+ fd_fix- libshacccg.suprx+ ux0:data/xash3d/valve+ ",
+              "requisitos: plugins, libshacccg e pasta conferidos (" + seen + ")");
+        const auto none = requirements::check(
+            "Copy System and Maps to ux0:data/DXV/game-data/. No kubridge or libshacccg plugin is required.\n"
+            "- fd_fix is not needed anymore.", plugins, "ur0:", [](const std::string &) { return false; });
+        check(none.size() == 1 && none[0].label == "ux0:data/DXV/game-data",
+              "requisitos: \"No kubridge ... is required\" não pede kubridge");
+        const auto paths = requirements::pathsIn("Put files in `ux0:/data/Game/` or ux0:data/<name>, not ux0:app.");
+        check(paths.size() == 1 && paths[0] == "ux0:/data/Game", "requisitos: caminhos citados no texto");
+    }
+
+    // Coleções e recentes.
+    {
+        const std::string folder = std::string(argv[1]) + "/colecoes";
+        { struct Q : fileops::Observer { bool cancelRequested() override { return false; } } q; uint64_t d = 0; if (fileops::exists(folder)) fileops::remove(folder, q, d, 0); }
+        {
+            collections::Book book(folder);
+            book.load();
+            book.played("id:AAAA00001", 100);
+            book.played("path:ux0:/x.iso", 200);
+            book.played("id:AAAA00001", 300);
+            check(book.toggle(collections::Favorites, "id:AAAA00001"), "coleções: entra nos Favoritos");
+            check(book.create("Zerados") && !book.create("Zerados") && !book.create("a\tb"),
+                  "coleções: cria, sem nome repetido");
+            book.toggle("Zerados", "path:ux0:/x.iso");
+            book.create("Vazia");
+        }
+        collections::Book again(folder);
+        again.load();
+        check(again.recent().size() == 2 && again.recent()[0] == "id:AAAA00001" &&
+                  again.lastPlayed("id:AAAA00001") == 300,
+              "coleções: recentes guardados, o último primeiro");
+        check(again.contains(collections::Favorites, "id:AAAA00001") &&
+                  again.contains("Zerados", "path:ux0:/x.iso") && again.names().size() == 2 &&
+                  again.names()[1] == "Vazia",
+              "coleções: favoritos e coleções relidos, inclusive a vazia");
+        check(!again.toggle(collections::Favorites, "id:AAAA00001") &&
+                  !again.contains(collections::Favorites, "id:AAAA00001"),
+              "coleções: sai dos Favoritos");
+        for (int i = 0; i < 40; ++i) again.played("id:G" + std::to_string(i), i);
+        check(again.recent().size() == collections::MaxRecent, "coleções: recentes limitados");
+    }
+
+    // Saves: cópia e restauração.
+    {
+        const std::string root = std::string(argv[1]) + "/saves_test";
+        { struct Q : fileops::Observer { bool cancelRequested() override { return false; } } q; uint64_t d = 0; if (fileops::exists(root)) fileops::remove(root, q, d, 0); }
+        const std::string savedata = root + "/user/00/savedata", psp = root + "/pspemu/PSP/SAVEDATA";
+        fs::makeDirectories(savedata + "/PCSE00001/sce_sys");
+        fs::writeFile(savedata + "/PCSE00001/save.bin", "v1");
+        fs::makeDirectories(psp + "/ULUS10041DATA00");
+        fs::makeDirectories(psp + "/ULUS10041SYS");
+        fs::makeDirectories(psp + "/ULES00000X");
+        check(saves::folders(psp, "ULUS10041", true).size() == 2 &&
+                  saves::folders(savedata, "PCSE00001", false).size() == 1 &&
+                  saves::folders(savedata, "PCSE00002", false).empty(),
+              "saves: pastas do jogo (Vita: o Title ID, PSP: as que começam pelo ID)");
+        struct Quiet : fileops::Observer {
+            bool cancelRequested() override { return false; }
+        } quiet;
+        const auto made = saves::backup(saves::folders(savedata, "PCSE00001", false), root + "/copias",
+                                        "PCSE00001", saves::stamp(0), quiet);
+        check(made.status == fileops::Status::Ok && saves::stamp(0) == "1970-01-01 00.00.00",
+              "saves: cópia feita");
+        fs::writeFile(savedata + "/PCSE00001/save.bin", "v2");
+        const auto list = saves::copies(root + "/copias", "PCSE00001");
+        check(list.size() == 1 && list[0].bytes == 2, "saves: cópia listada com o tamanho");
+        std::string now;
+        if (!list.empty()) {
+            const auto back = saves::restore(list[0], savedata, quiet);
+            fs::readFile(savedata + "/PCSE00001/save.bin", now);
+            check(back.status == fileops::Status::Ok && now == "v1" &&
+                      !fs::directoryExists(savedata + "/PCSE00001.expvita-old") &&
+                      fs::directoryExists(savedata + "/PCSE00001/sce_sys"),
+                  "saves: restaurado, sem sobras");
+        }
+    }
+
+    // VitaGrafix e PSVshell.
+    {
+        const std::string patchlist = "# x\n[PCSF00243, eboot.bin, 0x1] # EU\n[PCSA00107, eboot.bin, 0x2]\n@IB\n0:0x1 nop\n@FPS\n0:0x2 x\n\n"
+                                      "# Outro\n[PCSB00245, eboot.bin, 0x3]\n@FB\n1:0x1 a\n";
+        const auto games = vitagrafix::parsePatchlist(patchlist);
+        check(games.size() == 3 && games.at("PCSA00107").ib && games.at("PCSA00107").fps &&
+                  !games.at("PCSA00107").fb && games.at("PCSB00245").fb && !games.at("PCSB00245").ib,
+              "VitaGrafix: lista de jogos e o que cada um muda");
+        const std::string config = "[MAIN]\nENABLED=1\nOSD=1\n\n[PCSA00107]\nOSD=0\nIB=720x408\n\n[PCSB00245, eboot.bin, 0x3]\nFB=960x544\n";
+        const auto now = vitagrafix::read(config, "PCSA00107");
+        check(now.resolution == "720x408" && now.fps.empty(), "VitaGrafix: ajustes do jogo lidos");
+        vitagrafix::Settings want;
+        want.resolution = "960x544";
+        want.fps = "60";
+        const std::string edited = vitagrafix::write(config, "PCSA00107", want, games.at("PCSA00107"));
+        check(edited == "[MAIN]\nENABLED=1\nOSD=1\n\n[PCSA00107]\nOSD=0\nIB=960x544\nFPS=60\n\n[PCSB00245, eboot.bin, 0x3]\nFB=960x544\n",
+              "VitaGrafix: seção do jogo trocada, o resto intacto");
+        const std::string added = vitagrafix::write(config, "PCSF00243", want, games.at("PCSF00243"));
+        check(added == config + "\n[PCSF00243]\nIB=960x544\nFPS=60\n", "VitaGrafix: jogo novo ganha seção no fim");
+        const std::string cleared = vitagrafix::write("[PCSF00243]\nIB=960x544\n\n[MAIN]\nOSD=1\n", "PCSF00243",
+                                                      vitagrafix::Settings(), games.at("PCSF00243"));
+        check(cleared == "[MAIN]\nOSD=1\n", "VitaGrafix: voltar ao padrão tira a seção vazia (" + cleared + ")");
+
+        psvshell::Profile profile;
+        profile.mhz[psvshell::Cpu] = 444;
+        const std::string bytes = psvshell::encode(profile);
+        psvshell::Profile back;
+        check(bytes.size() == 40 && bytes.compare(0, 8, "PSVS0100") == 0 &&
+                  psvshell::decode(bytes, back) && back.mhz[psvshell::Cpu] == 444 && back.mhz[psvshell::Gpu] == 0 &&
+                  static_cast<unsigned char>(bytes[8]) == 1 && static_cast<unsigned char>(bytes[24]) == 444 % 256,
+              "PSVshell: perfil de 40 bytes, CPU manual e o resto padrão");
+        check(!psvshell::decode(std::string("PSVS0200") + bytes.substr(8), back),
+              "PSVshell: perfil de outra versão não é mexido");
     }
 
     // Atualização: a resposta do GitHub, comparação de versões e APP_VER.

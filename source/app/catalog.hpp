@@ -33,6 +33,12 @@ struct Entry {
     std::string id, author, version, description, url, icon, date;
     uint64_t size = 0;
     uint64_t downloads = 0;
+    // From PS Vita Alive Store's catalog (VegettoSan/PSVitaAlive).
+    std::string requirements; // what it needs: plugins, the game's files...
+    std::string genres;       // "platformer, puzzle"
+    std::string status;       // "Verified", "Legacy", "Archive"
+    std::string page;         // the project's page (source or releases)
+    std::string sources;      // the catalogs it came from: "PSVitaAlive · VitaHomebrewDB"
 };
 
 // Reads vita.json: an array of flat objects whose values are all strings.

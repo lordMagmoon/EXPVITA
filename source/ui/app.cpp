@@ -3,6 +3,11 @@
 #include "archives.hpp"
 #include "autoboot.hpp"
 #include "catalog.hpp"
+#include "alive.hpp"
+#include "collections.hpp"
+#include "requirements.hpp"
+#include "saves.hpp"
+#include "tweaks.hpp"
 #include "shellplugin.hpp"
 #include "store.hpp"
 #include "update.hpp"
@@ -462,7 +467,7 @@ struct Toast {
     double until = 0;
 };
 
-enum class Screen { Home, Games, Store, Files, Downloads, Receive, Install, Organize, Settings, About };
+enum class Screen { Home, Games, GameInfo, Store, Files, Downloads, Receive, Install, Organize, Settings, About };
 
 struct Tile {
     Screen screen;
@@ -476,8 +481,8 @@ const Tile Tiles[] = {
      "Your Vita, PSP and PS1 games and the RetroArch systems, with covers.",
      "Seus jogos de Vita, PSP e PS1 e os sistemas do RetroArch, com capas."},
     {Screen::Store, "shopping-bag", "Store", "Loja",
-     "Vita and PSP homebrew from VitaHomebrewDB, installed right here.",
-     "Homebrews de Vita e PSP do VitaHomebrewDB, instalados aqui mesmo."},
+     "Vita and PSP homebrew and ports from three community catalogs, installed right here.",
+     "Homebrews e ports de Vita e PSP de três catálogos da comunidade, instalados aqui mesmo."},
     {Screen::Files, "folder-open", "Files", "Arquivos",
      "Browse every partition: copy, move, rename, delete, extract archives and install VPKs.",
      "Navegue por todas as partições: copie, mova, renomeie, apague, extraia arquivos e instale VPKs."},
@@ -540,8 +545,34 @@ struct App::State {
     bool vpksScanned = false;
 
     Screen screen = Screen::Home;
-    int homeFocus = 0;
+    int homeFocus = 0; // in the store-and-tools area
     float homeAnim[TileCount] = {};
+    // Home: 0 the games area, 1 store and tools.
+    int homeArea = 0;
+    static constexpr int HomeGameSlots = 9; // the library and 8 games
+    int homeGameFocus = 0;
+    float homeGameAnim[HomeGameSlots] = {};
+
+    // Recent games, Favorites and collections.
+    collections::Book book{platform::dataFolder()};
+    struct GameRef {
+        int system = -1, game = -1;
+    };
+    std::map<std::string, GameRef> gameByKey; // library::keyOf -> where it is
+    std::set<std::string> portIds;            // title IDs the catalogs call ports
+    std::string gamesTabKey;
+    std::vector<GameRef> gameView;
+    bool gameViewDirty = true;
+    std::vector<int> retroSystems; // the RetroArch systems, for the Retro tab
+    int retroFilter = 0;           // 0 every system, n the n-th of retroSystems
+
+    // Game details.
+    GameRef detailRef;
+    Screen detailFrom = Screen::Games;
+    int detailTab = 0, detailFocus = 0, noFocus = -1;
+    float detailScroll = 0;
+    std::map<std::string, vitagrafix::Support> vgList;
+    bool vgListRead = false;
 
     Dialog dialog;
     Menu menu;
@@ -595,6 +626,9 @@ struct App::State {
     std::vector<catalog::Entry> storeVitaResult, storePspResult;
     std::mutex storeMutex;
     bool storeLoading = false, storeLoaded = false, storeReady = false, storeFromCache = false;
+    bool storeOnline = false;  // read from the network this session (else from the cards)
+    bool storeNetwork = false; // what the running load does
+    int storeSort = 0;         // 0 popular, 1 newest, 2 A-Z, 3 smallest
     std::string storeError, storeErrorResult;
     pthread_t storeThread{};
     bool storeThreadStarted = false;
@@ -639,6 +673,7 @@ struct App::State {
     {
         settings.load();
         settings.applyLanguage();
+        book.load();
         // Every letter the screens use, ready before the first frame: a
         // letter drawn for the first time mid-screen makes the Vita stutter.
         std::string letters;
@@ -662,6 +697,8 @@ struct App::State {
             }
         }
         startInspector();
+        // The catalogs saved last time, for the Ports tab (no network now).
+        loadStore(false);
     }
 
     ~State()
@@ -837,11 +874,13 @@ struct App::State {
         } else if (next == Screen::Downloads) {
             downloadFocus = 0;
         } else if (next == Screen::Store) {
-            if (!storeLoaded && !storeLoading) loadStore();
+            if (!storeOnline && !storeLoading) loadStore(true);
         } else if (next == Screen::Games) {
             if (!libraryScanned) {
                 scanLibrary();
             }
+            if (gamesTabKey.empty()) gamesTabKey = book.recent().empty() ? "vita" : "recent";
+            gameViewDirty = true;
         } else if (next == Screen::Settings) {
             pluginState = shellplugin::state(pluginPlaces());
             // A newer EXP VITA carries a newer plugin: the file is refreshed
@@ -1950,17 +1989,87 @@ struct App::State {
     }
 
     // ------------------------------------------------------------ home
+    //
+    // Two areas, as on the PS5: Games (the library and the games played
+    // last) and Store and tools. L and R switch between them.
+
+    std::vector<int> toolTiles() const
+    {
+        std::vector<int> list;
+        for (int i = 0; i < TileCount; ++i) {
+            if (Tiles[i].screen != Screen::Games) list.push_back(i);
+        }
+        return list;
+    }
+
+    // The games after the library on the home row: the ones played last,
+    // or (before any) the first ones of the library.
+    std::vector<GameRef> homeGames() const
+    {
+        const int room = HomeGameSlots - 1;
+        std::vector<GameRef> list;
+        for (const std::string &key : book.recent()) {
+            const auto found = gameByKey.find(key);
+            if (found != gameByKey.end()) list.push_back(found->second);
+            if (static_cast<int>(list.size()) == room) return list;
+        }
+        if (list.empty()) {
+            for (int s = 0; s < static_cast<int>(systems.size()); ++s) {
+                for (int i = 0; i < static_cast<int>(systems[s].games.size()); ++i) {
+                    if (static_cast<int>(list.size()) == room) return list;
+                    list.push_back({s, i});
+                }
+            }
+        }
+        return list;
+    }
+
+    std::string playedText(const std::string &key) const
+    {
+        const int64_t when = book.lastPlayed(key);
+        if (when <= 0) return "";
+        const int64_t days = (static_cast<int64_t>(std::time(nullptr)) - when) / 86400;
+        if (days <= 0) return L("Played today", "Jogado hoje");
+        if (days == 1) return L("Played yesterday", "Jogado ontem");
+        return std::string(L("Played ", "Jogado há ")) + std::to_string(days) + L(" days ago", " dias");
+    }
 
     void homeInput()
     {
-        if (repeated(Button::Left) && homeFocus > 0) {
-            --homeFocus;
+        takeLibrary();
+        if (!libraryScanned && !libraryScanning) {
+            scanLibrary();
         }
-        if (repeated(Button::Right) && homeFocus < TileCount - 1) {
-            ++homeFocus;
-        }
-        if (pressed(confirmButton())) {
-            go(Tiles[homeFocus].screen);
+        if (pressed(Button::L)) homeArea = 0;
+        if (pressed(Button::R)) homeArea = 1;
+        if (homeArea == 0) {
+            const std::vector<GameRef> games = homeGames();
+            const int count = 1 + static_cast<int>(games.size());
+            homeGameFocus = std::max(0, std::min(homeGameFocus, count - 1));
+            if (repeated(Button::Left) && homeGameFocus > 0) --homeGameFocus;
+            if (repeated(Button::Right) && homeGameFocus < count - 1) ++homeGameFocus;
+            if (pressed(confirmButton())) {
+                if (homeGameFocus == 0) {
+                    go(Screen::Games);
+                } else {
+                    const GameRef ref = games[homeGameFocus - 1];
+                    launchGame(systems[ref.system], systems[ref.system].games[ref.game]);
+                }
+                return;
+            }
+            if (pressed(Button::Triangle) && homeGameFocus > 0) {
+                openDetails(games[homeGameFocus - 1], Screen::Home);
+                return;
+            }
+        } else {
+            const std::vector<int> tools = toolTiles();
+            homeFocus = std::max(0, std::min(homeFocus, static_cast<int>(tools.size()) - 1));
+            if (repeated(Button::Left) && homeFocus > 0) --homeFocus;
+            if (repeated(Button::Right) && homeFocus < static_cast<int>(tools.size()) - 1) ++homeFocus;
+            if (pressed(confirmButton())) {
+                go(Tiles[tools[homeFocus]].screen);
+                return;
+            }
         }
         if (pressed(Button::Start)) {
             ask(L("Close EXP VITA?", "Fechar o EXP VITA?"),
@@ -1971,53 +2080,165 @@ struct App::State {
         }
     }
 
-    void drawHome()
+    // The area names beside the logo, L and R.
+    void drawAreaTabs()
     {
-        drawTopBar("");
-        // The tiles: the one with the focus is bigger and lit.
+        const char *names[2] = {L("Games", "Jogos"), L("Store and tools", "Loja e ferramentas")};
+        float x = 222;
+        drawGlyph(Button::L, x, 15);
+        hit(x - 6, 6, 38, 44, [this] { inject(Button::L); });
+        x += 40;
+        for (int i = 0; i < 2; ++i) {
+            const int w = g.textWidth(names[i], Heading);
+            const bool on = i == homeArea;
+            g.text(names[i], x, 16, Heading, on ? pal::Text : pal::Faint);
+            if (on) g.round(x, 46, w, 3, 1.5f, pal::Accent);
+            hit(x - 10, 6, w + 20, 46, [this, i] { homeArea = i; });
+            x += w + 28;
+        }
+        drawGlyph(Button::R, x - 8, 15);
+        hit(x - 14, 6, 38, 44, [this] { inject(Button::R); });
+    }
+
+    // A row of tiles; the focused one is bigger and lit. draw fills a tile.
+    void drawTileRow(int count, int focus, float *anim,
+                     const std::function<void(int, float, float, float, bool)> &draw,
+                     const std::function<void(int)> &touched)
+    {
         const float small = 82, big = 114, gap = 14; // nine tiles fit
         float x = 40;
         const float rowY = 78;
-        for (int i = 0; i < TileCount; ++i) {
-            homeAnim[i] = approach(homeAnim[i], i == homeFocus ? 1.0f : 0.0f, dt, 14);
-            const float size = small + (big - small) * homeAnim[i];
+        for (int i = 0; i < count; ++i) {
+            anim[i] = approach(anim[i], i == focus ? 1.0f : 0.0f, dt, 14);
+            const float size = small + (big - small) * anim[i];
             const float ty = rowY + (big - size) / 2;
-            if (i == homeFocus) {
+            if (i == focus) {
                 g.glow(x, ty, size, size, 22, pal::Accent, 14);
             }
-            g.round(x, ty, size, size, 22,
-                    rgb(255, 255, 255, static_cast<uint8_t>(22 + 26 * homeAnim[i])));
-            if (i == homeFocus) {
+            g.round(x, ty, size, size, 22, rgb(255, 255, 255, static_cast<uint8_t>(22 + 26 * anim[i])));
+            draw(i, x, ty, size, i == focus);
+            if (i == focus) {
                 g.outline(x, ty, size, size, 22, 3, rgb(255, 255, 255, 240));
             }
-            hit(x, ty, size, size, [this, i] {
-                homeFocus = i;
-                inject(confirmButton());
-            });
-            const float iconSize = size * 0.46f;
-            g.icon(Tiles[i].icon, x + (size - iconSize) / 2, ty + (size - iconSize) / 2,
-                   iconSize, i == homeFocus ? pal::Text : pal::Muted);
+            hit(x, ty, size, size, [touched, i] { touched(i); });
             x += size + gap;
         }
+    }
 
-        const Tile &tile = Tiles[homeFocus];
+    // A game's picture fitted in a square, or an icon when it has none.
+    void drawCover(const library::Game &game, library::Kind kind, float x, float y, float size,
+                   bool titleWhenBare)
+    {
+        int w = 0, h = 0;
+        SDL_Texture *cover = game.cover.empty() ? nullptr : g.picture(game.cover, 192, w, h);
+        if (cover != nullptr && w > 0 && h > 0) {
+            const float inner = size - size * 0.08f;
+            const float scale = std::min(inner / w, inner / h);
+            g.drawPicture(cover, x + (size - w * scale) / 2, y + (size - h * scale) / 2, w * scale, h * scale);
+            return;
+        }
+        const float icon = size * 0.42f;
+        g.icon(kind == library::Kind::RetroArch ? "gamepad-2" : "joystick", x + (size - icon) / 2,
+               y + (size - icon) / 2 - (titleWhenBare ? size * 0.1f : 0), icon, pal::Faint);
+        if (titleWhenBare) {
+            g.paragraph(game.title, x + 10, y + size - 42, Tiny, pal::Muted, static_cast<int>(size - 20), 2);
+        }
+    }
+
+    void pill(const std::string &label, float x, float y, bool filled, std::function<void()> touched,
+              float *width = nullptr)
+    {
+        const float pw = g.textWidth(label, BodyStrong) + 64;
+        if (filled) {
+            g.glow(x, y, pw, 46, 23, rgb(255, 255, 255), 8);
+            g.round(x, y, pw, 46, 23, rgb(255, 255, 255));
+        } else {
+            g.round(x, y, pw, 46, 23, rgb(255, 255, 255, 26));
+            g.outline(x, y, pw, 46, 23, 2, rgb(255, 255, 255, 120));
+        }
+        g.text(label, x + pw / 2, y + 11, BodyStrong, filled ? rgb(10, 20, 40) : pal::Text, Align::Center);
+        hit(x, y, pw, 46, std::move(touched));
+        if (width != nullptr) *width = pw;
+    }
+
+    void drawHome()
+    {
+        takeLibrary();
+        drawTopBar("");
+        drawAreaTabs();
         const float heroY = 236;
+        const float cx = 520, cy = heroY - 6, cw = 400, ch = 236;
+        if (homeArea == 0) {
+            const std::vector<GameRef> games = homeGames();
+            const int count = 1 + static_cast<int>(games.size());
+            homeGameFocus = std::max(0, std::min(homeGameFocus, count - 1));
+            drawTileRow(count, homeGameFocus, homeGameAnim,
+                        [this, &games](int i, float x, float y, float size, bool focused) {
+                            if (i == 0) {
+                                const float icon = size * 0.46f;
+                                g.icon("layout-grid", x + (size - icon) / 2, y + (size - icon) / 2, icon,
+                                       focused ? pal::Text : pal::Muted);
+                                return;
+                            }
+                            const GameRef ref = games[i - 1];
+                            drawCover(systems[ref.system].games[ref.game], systems[ref.system].kind, x, y,
+                                      size, false);
+                        },
+                        [this](int i) {
+                            if (homeGameFocus == i) inject(confirmButton());
+                            else homeGameFocus = i;
+                        });
+            if (homeGameFocus == 0) {
+                g.text(L("Library", "Biblioteca"), 40, heroY, Title, pal::Text);
+                g.paragraph(L("Every game: PS Vita, PSP, PS1, ports, retro systems and homebrew, "
+                              "with Favorites and your own collections.",
+                              "Todos os jogos: PS Vita, PSP, PS1, ports, retrô e homebrews, com "
+                              "Favoritos e suas próprias coleções."),
+                            40, heroY + 50, Body, pal::Muted, 430, 3);
+                pill(L("Open", "Abrir"), 40, 412, true, [this] { inject(confirmButton()); });
+                card(cx, cy, cw, ch);
+                drawHomeCard(Screen::Games, cx + 24, cy + 22, cw - 48, ch - 44);
+                drawHints({{confirmButton(), L("Open", "Abrir")}, {Button::Start, L("Close", "Fechar")}});
+            } else {
+                const GameRef ref = games[homeGameFocus - 1];
+                const library::System &system = systems[ref.system];
+                const library::Game &game = system.games[ref.game];
+                float ty = heroY - 4;
+                ty += g.paragraph(game.title, 40, ty, Title, pal::Text, 450, 2, 1.1f) + 8;
+                std::string sub = system.label;
+                const std::string played = playedText(library::keyOf(system, game));
+                if (!played.empty()) sub += "  ·  " + played;
+                g.text(sub, 40, ty, Body, pal::Muted, Align::Left, 450);
+                float pw = 0;
+                pill(L("Play", "Jogar"), 40, 412, true, [this] { inject(confirmButton()); }, &pw);
+                pill(L("Details", "Detalhes"), 40 + pw + 14, 412, false, [this] { inject(Button::Triangle); });
+                card(cx, cy, cw, ch);
+                drawCover(game, system.kind, cx + (cw - (ch - 24)) / 2, cy + 12, ch - 24, true);
+                drawHints({{confirmButton(), L("Play", "Jogar")},
+                           {Button::Triangle, L("Details", "Detalhes")},
+                           {Button::Start, L("Close", "Fechar")}});
+            }
+            return;
+        }
+
+        const std::vector<int> tools = toolTiles();
+        homeFocus = std::max(0, std::min(homeFocus, static_cast<int>(tools.size()) - 1));
+        drawTileRow(static_cast<int>(tools.size()), homeFocus, homeAnim,
+                    [this, &tools](int i, float x, float y, float size, bool focused) {
+                        const float iconSize = size * 0.46f;
+                        g.icon(Tiles[tools[i]].icon, x + (size - iconSize) / 2, y + (size - iconSize) / 2,
+                               iconSize, focused ? pal::Text : pal::Muted);
+                    },
+                    [this](int i) {
+                        homeFocus = i;
+                        inject(confirmButton());
+                    });
+        const Tile &tile = Tiles[tools[homeFocus]];
         g.text(L(tile.en, tile.pt), 40, heroY, Title, pal::Text);
         g.paragraph(L(tile.aboutEn, tile.aboutPt), 40, heroY + 50, Body, pal::Muted, 430, 3);
-
-        // The pill button, like the console's "Play".
-        const std::string open = L("Open", "Abrir");
-        const float pw = g.textWidth(open, BodyStrong) + 64;
-        g.glow(40, 412, pw, 46, 23, rgb(255, 255, 255), 8);
-        g.round(40, 412, pw, 46, 23, rgb(255, 255, 255));
-        g.text(open, 40 + pw / 2, 423, BodyStrong, rgb(10, 20, 40), Align::Center);
-        hit(40, 412, pw, 46, [this] { inject(confirmButton()); });
-
-        // What the tile has to say, on the right.
-        const float cx = 520, cy = heroY - 6, cw = 400, ch = 236;
+        pill(L("Open", "Abrir"), 40, 412, true, [this] { inject(confirmButton()); });
         card(cx, cy, cw, ch);
         drawHomeCard(tile.screen, cx + 24, cy + 22, cw - 48, ch - 44);
-
         drawHints({{confirmButton(), L("Open", "Abrir")}, {Button::Start, L("Close", "Fechar")}});
     }
 
@@ -2174,6 +2395,36 @@ struct App::State {
                 g.text(row.first, x, ry, Body, pal::Muted);
                 g.text(row.second, x + w, ry, BodyStrong, pal::Text, Align::Right);
                 ry += 44;
+            }
+            break;
+        }
+        case Screen::Store: {
+            if (!storeLoaded) {
+                g.text(L("Reading the catalogs…", "Lendo os catálogos…"), x, y, Body, pal::Muted);
+                break;
+            }
+            size_t ports = 0;
+            for (const catalog::Entry &e : storeVita) ports += e.type == catalog::Type::Port;
+            const size_t total = storeVita.size() + storePsp.size();
+            if (total == 0) {
+                g.icon("shopping-bag", x, y, 40, pal::Accent);
+                g.paragraph(L("Open it to read the catalogs (it needs Wi-Fi the first time).",
+                              "Abra para ler os catálogos (na primeira vez precisa de Wi-Fi)."),
+                            x, y + 56, Body, pal::Muted, int(w), 3);
+                break;
+            }
+            g.text(std::to_string(total), x, y - 6, Huge, pal::Text);
+            g.text(L("apps", "apps"), x + g.textWidth(std::to_string(total), Huge) + 12, y + 16, Body, pal::Muted);
+            const std::pair<std::string, size_t> rows[] = {
+                {L("Vita homebrew and tools", "Homebrews e ferramentas de Vita"), storeVita.size() - ports},
+                {L("Ports", "Ports"), ports},
+                {L("PSP homebrew", "Homebrews de PSP"), storePsp.size()},
+            };
+            float ry = y + 62;
+            for (const auto &row : rows) {
+                g.text(row.first, x, ry, Body, pal::Muted);
+                g.text(std::to_string(row.second), x + w, ry, BodyStrong, pal::Text, Align::Right);
+                ry += 34;
             }
             break;
         }
@@ -2823,15 +3074,23 @@ struct App::State {
         for (size_t i = 0; i < systems.size(); ++i) {
             if (systems[i].id == keep) systemFocus = static_cast<int>(i);
         }
-        gameFocus = std::min(gameFocus, gameCount() - 1);
-        if (gameFocus < 0) gameFocus = 0;
-    }
-
-    int gameCount() const
-    {
-        return systemFocus < static_cast<int>(systems.size())
-                   ? static_cast<int>(systems[systemFocus].games.size())
-                   : 0;
+        gameByKey.clear();
+        for (int s = 0; s < static_cast<int>(systems.size()); ++s) {
+            for (int i = 0; i < static_cast<int>(systems[s].games.size()); ++i) {
+                gameByKey[library::keyOf(systems[s], systems[s].games[i])] = {s, i};
+            }
+        }
+        gameViewDirty = true;
+        // The details screen points into the old list: find its game again.
+        if (screen == Screen::GameInfo) {
+            const auto found = gameByKey.find(detail.key);
+            if (found != gameByKey.end()) {
+                detailRef = found->second;
+                loadDetail();
+            } else {
+                screen = detailFrom;
+            }
+        }
     }
 
     static constexpr int GameColumns = 5;
@@ -2892,6 +3151,7 @@ struct App::State {
                 error.clear();
             }
         }
+        book.played(library::keyOf(system, game), static_cast<int64_t>(std::time(nullptr)));
         // For the shell plugin: this game was started from EXP VITA, so its
         // end brings EXP VITA back.
         fs::makeDirectories(platform::dataFolder());
@@ -2956,6 +3216,111 @@ struct App::State {
             });
     }
 
+    // ------------------------------------------------------------ games tabs
+    //
+    // Recent, Favorites, the person's collections, then PS Vita, PSP, PS1,
+    // Ports, Retro and Homebrew (each only when it has games). A port is a
+    // homebrew the catalogs call a port.
+
+    struct GamesTab {
+        std::string key, label;
+    };
+
+    bool isPort(const library::Game &game) const
+    {
+        return !game.titleId.empty() && portIds.count(game.titleId) != 0;
+    }
+
+    std::vector<GamesTab> gamesTabs() const
+    {
+        std::vector<GamesTab> tabs{{"recent", L("Recent", "Recentes")}, {"fav", L("Favorites", "Favoritos")}};
+        for (const std::string &name : book.names()) tabs.push_back({"c:" + name, name});
+        bool vita = false, psp = false, ps1 = false, retro = false, ports = false, homebrew = false;
+        for (const library::System &system : systems) {
+            if (system.id == "PSVITA") vita = true;
+            if (system.id == "PSP") psp = true;
+            if (system.id == "PS1_ADRENALINE") ps1 = true;
+            if (system.kind == library::Kind::RetroArch) retro = true;
+            if (system.id == "HOMEBREW") {
+                for (const library::Game &game : system.games) (isPort(game) ? ports : homebrew) = true;
+            }
+        }
+        if (vita) tabs.push_back({"vita", "PS Vita"});
+        if (psp) tabs.push_back({"psp", "PSP"});
+        if (ps1) tabs.push_back({"ps1", "PS1"});
+        if (ports) tabs.push_back({"ports", "Ports"});
+        if (retro) tabs.push_back({"retro", L("Retro", "Retrô")});
+        if (homebrew) tabs.push_back({"homebrew", "Homebrew"});
+        return tabs;
+    }
+
+    int gamesTabIndex(const std::vector<GamesTab> &tabs) const
+    {
+        for (size_t i = 0; i < tabs.size(); ++i) {
+            if (tabs[i].key == gamesTabKey) return static_cast<int>(i);
+        }
+        return 0;
+    }
+
+    void rebuildGameView()
+    {
+        gameViewDirty = false;
+        gameView.clear();
+        retroSystems.clear();
+        auto addKeys = [this](const std::vector<std::string> &keys) {
+            for (const std::string &key : keys) {
+                const auto found = gameByKey.find(key);
+                if (found != gameByKey.end()) gameView.push_back(found->second);
+            }
+        };
+        const std::string &key = gamesTabKey;
+        if (key == "recent") {
+            addKeys(book.recent());
+        } else if (key == "fav") {
+            addKeys(book.keys(collections::Favorites));
+        } else if (key.compare(0, 2, "c:") == 0) {
+            addKeys(book.keys(key.substr(2)));
+        } else {
+            for (int s = 0; s < static_cast<int>(systems.size()); ++s) {
+                const library::System &system = systems[s];
+                bool take = false;
+                if (key == "vita") take = system.id == "PSVITA";
+                if (key == "psp") take = system.id == "PSP";
+                if (key == "ps1") take = system.id == "PS1_ADRENALINE";
+                if (key == "retro" && system.kind == library::Kind::RetroArch) {
+                    retroSystems.push_back(s);
+                    take = retroFilter == 0 || static_cast<int>(retroSystems.size()) == retroFilter;
+                }
+                if ((key == "ports" || key == "homebrew") && system.id == "HOMEBREW") {
+                    for (int i = 0; i < static_cast<int>(system.games.size()); ++i) {
+                        if (isPort(system.games[i]) == (key == "ports")) gameView.push_back({s, i});
+                    }
+                    continue;
+                }
+                if (!take) continue;
+                for (int i = 0; i < static_cast<int>(system.games.size()); ++i) gameView.push_back({s, i});
+            }
+        }
+        gameFocus = std::max(0, std::min(gameFocus, static_cast<int>(gameView.size()) - 1));
+    }
+
+    void chooseGamesTab(const std::string &key)
+    {
+        if (gamesTabKey == key) return;
+        gamesTabKey = key;
+        gameFocus = 0;
+        gameScroll = 0;
+        retroFilter = 0;
+        gameViewDirty = true;
+    }
+
+    // Where a game's saves are, for the details screen.
+    static std::string pspemuOf(const std::string &path)
+    {
+        const size_t at = path.find("/pspemu/");
+        return at == std::string::npos ? platform::mainRoot() + "/pspemu" : path.substr(0, at + 7);
+    }
+
     void gamesInput()
     {
         takeLibrary();
@@ -2963,71 +3328,90 @@ struct App::State {
             screen = Screen::Home;
             return;
         }
-        const int systemsCount = static_cast<int>(systems.size());
-        if (systemsCount > 0) {
-            int nextSystem = systemFocus;
-            if (pressed(Button::L)) nextSystem = (systemFocus + systemsCount - 1) % systemsCount;
-            if (pressed(Button::R)) nextSystem = (systemFocus + 1) % systemsCount;
-            if (nextSystem != systemFocus) {
-                systemFocus = nextSystem;
-                gameFocus = 0;
-                gameScroll = 0;
-            }
-        }
-        const int count = gameCount();
+        const std::vector<GamesTab> tabs = gamesTabs();
+        const int tab = gamesTabIndex(tabs);
+        if (gamesTabKey != tabs[tab].key) chooseGamesTab(tabs[tab].key);
+        const int tabCount = static_cast<int>(tabs.size());
+        if (pressed(Button::L)) chooseGamesTab(tabs[(tab + tabCount - 1) % tabCount].key);
+        if (pressed(Button::R)) chooseGamesTab(tabs[(tab + 1) % tabCount].key);
+        if (gameViewDirty) rebuildGameView();
+        const int count = static_cast<int>(gameView.size());
         if (count > 0) {
             if (repeated(Button::Left) && gameFocus % GameColumns > 0) --gameFocus;
-            if (repeated(Button::Right) && gameFocus % GameColumns < GameColumns - 1 &&
-                gameFocus < count - 1)
+            if (repeated(Button::Right) && gameFocus % GameColumns < GameColumns - 1 && gameFocus < count - 1)
                 ++gameFocus;
             if (repeated(Button::Up) && gameFocus >= GameColumns) gameFocus -= GameColumns;
             if (repeated(Button::Down) && gameFocus / GameColumns < (count - 1) / GameColumns)
                 gameFocus = std::min(count - 1, gameFocus + GameColumns);
         }
         if (count > 0 && pressed(confirmButton())) {
-            launchGame(systems[systemFocus], systems[systemFocus].games[gameFocus]);
+            const GameRef ref = gameView[gameFocus];
+            launchGame(systems[ref.system], systems[ref.system].games[ref.game]);
             return;
         }
-        if (pressed(Button::Triangle)) {
+        if (count > 0 && pressed(Button::Triangle)) {
+            openDetails(gameView[gameFocus], Screen::Games);
+            return;
+        }
+        if (pressed(Button::Square) && gamesTabKey == "retro" && retroSystems.size() > 1) {
+            retroFilter = (retroFilter + 1) % (static_cast<int>(retroSystems.size()) + 1);
+            gameFocus = 0;
+            gameScroll = 0;
+            gameViewDirty = true;
+        }
+        if (pressed(Button::Start)) {
             std::vector<MenuItem> items;
             if (count > 0) {
-                const library::System system = systems[systemFocus];
-                const library::Game game = system.games[gameFocus];
-                items.push_back({L("Play", "Jogar"), "play", true,
-                                 [this, system, game] { launchGame(system, game); }});
-                if (!game.path.empty()) {
-                    items.push_back({L("Show in Files", "Mostrar em Arquivos"), "folder-open",
-                                     true, [this, game] {
-                                         screen = Screen::Files;
-                                         parts = platform::partitions();
-                                         cwd = parentOf(game.path);
-                                         reload(baseName(game.path));
-                                         fileScroll = fileFocus * RowHeight;
-                                     }});
-                }
-            }
-            if (count > 0) {
-                const library::Game &game = systems[systemFocus].games[gameFocus];
+                const GameRef ref = gameView[gameFocus];
+                const library::System &system = systems[ref.system];
+                const library::Game game = system.games[ref.game];
                 if (!game.coverUrl.empty() && !fileops::exists(game.coverFile)) {
-                    const library::System one{systems[systemFocus].id, "", "", "",
-                                              systems[systemFocus].kind, {game}};
-                    items.push_back({L("Download this cover", "Baixar a capa deste jogo"),
-                                     "image", true, [this, one] { downloadCovers({one}); }});
+                    const library::System one{system.id, "", "", "", system.kind, {game}};
+                    items.push_back({L("Download this cover", "Baixar a capa deste jogo"), "image", true,
+                                     [this, one] { downloadCovers({one}); }});
                 }
-                const library::System here = systems[systemFocus];
-                items.push_back({L("Get covers: this system", "Baixar capas deste sistema"),
-                                 "download", !covers::missing({here}).empty(),
-                                 [this, here] { downloadCovers({here}); }});
             }
-            items.push_back({L("Get covers: all systems", "Baixar capas de todos"),
-                             "download", !systems.empty(),
-                             [this] { downloadCovers(systems); }});
-            items.push_back({L("Search again", "Procurar de novo"), "refresh-cw", true,
-                             [this] { scanLibrary(); }});
-            openMenu(count > 0 ? systems[systemFocus].games[gameFocus].title
-                               : L("Games", "Jogos"),
-                     items);
+            items.push_back({L("Get covers: all games", "Baixar capas de todos os jogos"), "download",
+                             !systems.empty(), [this] { downloadCovers(systems); }});
+            items.push_back({L("New collection…", "Nova coleção…"), "list-plus", true, [this] { newCollection(""); }});
+            if (gamesTabKey.compare(0, 2, "c:") == 0) {
+                const std::string name = gamesTabKey.substr(2);
+                items.push_back({std::string(L("Delete the collection ", "Apagar a coleção ")) + "“" + name + "”",
+                                 "trash", true, [this, name] {
+                                     ask(L("Delete the collection?", "Apagar a coleção?"),
+                                         std::string("“") + name + "”. " +
+                                             L("The games stay installed.", "Os jogos continuam instalados."),
+                                         {L("Delete", "Apagar"), L("Cancel", "Cancelar")},
+                                         [this, name](int choice) {
+                                             if (choice != 0) return;
+                                             book.remove(name);
+                                             chooseGamesTab("fav");
+                                         },
+                                         "trash", pal::Bad);
+                                 }});
+            }
+            items.push_back({L("Search again", "Procurar de novo"), "refresh-cw", true, [this] { scanLibrary(); }});
+            openMenu(L("Games", "Jogos"), items);
         }
+    }
+
+    // Asks for a name; a game key, when given, goes into the new collection.
+    void newCollection(const std::string &gameKey)
+    {
+        type(L("Name of the collection", "Nome da coleção"), "", platform::Keyboard::Text,
+             [this, gameKey](const std::string &text) {
+                 std::string name = text;
+                 while (!name.empty() && name.back() == ' ') name.pop_back();
+                 if (!book.create(name)) {
+                     say(L("That name cannot be used (empty or taken).",
+                           "Esse nome não serve (vazio ou já usado)."),
+                         false);
+                     return;
+                 }
+                 if (!gameKey.empty()) book.toggle(name, gameKey);
+                 gameViewDirty = true;
+                 say(std::string(L("Collection created: ", "Coleção criada: ")) + name);
+             });
     }
 
     void drawGames()
@@ -3040,53 +3424,52 @@ struct App::State {
             } else {
                 g.icon("gamepad-2", 44, 120, 48, pal::Faint);
                 g.paragraph(L("No games found. Put ROMs in ux0:data/RetroFlow/ROMS/<system> "
-                              "(the same folders RetroFlow uses) and press △ to look again.",
+                              "(the same folders RetroFlow uses) and press START to look again.",
                               "Nenhum jogo encontrado. Coloque ROMs em "
                               "ux0:data/RetroFlow/ROMS/<sistema> (as mesmas pastas do "
-                              "RetroFlow) e aperte △ para procurar de novo."),
+                              "RetroFlow) e aperte START para procurar de novo."),
                             110, 124, Body, pal::Muted, 760, 4);
             }
-            drawHints({{Button::Triangle, L("Options", "Opções")},
-                       {backButton(), L("Back", "Voltar")}});
+            drawHints({{Button::Start, L("Options", "Opções")}, {backButton(), L("Back", "Voltar")}});
             return;
         }
-
+        const std::vector<GamesTab> tabs = gamesTabs();
+        const int tab = gamesTabIndex(tabs);
+        if (gamesTabKey != tabs[tab].key) chooseGamesTab(tabs[tab].key);
+        if (gameViewDirty) rebuildGameView();
         {
-            const size_t n = systems[systemFocus].games.size();
-            drawTopBar(std::string(L("Games", "Jogos")) + "  ·  " + std::to_string(n) +
-                       (n == 1 ? L(" game", " jogo") : L(" games", " jogos")));
+            const size_t n = gameView.size();
+            std::string title = std::string(L("Games", "Jogos")) + "  ·  " + std::to_string(n) +
+                                (n == 1 ? L(" game", " jogo") : L(" games", " jogos"));
+            if (gamesTabKey == "retro" && retroFilter > 0 && retroFilter <= static_cast<int>(retroSystems.size())) {
+                title += "  ·  " + systems[retroSystems[retroFilter - 1]].label;
+            }
+            drawTopBar(title);
         }
-        // The systems, as a row of pills: L and R move between them.
+        // The tabs, as a row of pills: L and R move between them.
         float pillsWidth = 0;
         std::vector<float> widths;
-        for (const library::System &system : systems) {
-            widths.push_back(g.textWidth(system.label, BodyStrong) + 36);
+        for (const GamesTab &t : tabs) {
+            widths.push_back(g.textWidth(t.label, BodyStrong) + 36);
             pillsWidth += widths.back() + 10;
         }
         float focusX = 0;
-        for (int i = 0; i < systemFocus; ++i) focusX += widths[i] + 10;
+        for (int i = 0; i < tab; ++i) focusX += widths[i] + 10;
         const float railW = 840;
-        const float wanted = std::max(0.0f, std::min(focusX + widths[systemFocus] / 2 - railW / 2,
-                                                     pillsWidth - railW));
+        const float wanted = std::max(0.0f, std::min(focusX + widths[tab] / 2 - railW / 2, pillsWidth - railW));
         systemScroll = approach(systemScroll, wanted, dt);
         SDL_Rect clip{60, 60, static_cast<int>(railW), 50};
         SDL_RenderSetClipRect(g.renderer(), &clip);
         float px = 60 - systemScroll;
-        for (size_t i = 0; i < systems.size(); ++i) {
-            const bool focused = static_cast<int>(i) == systemFocus;
-            g.round(px, 66, widths[i], 38, 19,
-                    focused ? rgb(255, 255, 255) : rgb(255, 255, 255, 26));
-            g.text(systems[i].label, px + widths[i] / 2, 74, BodyStrong,
-                   focused ? rgb(10, 20, 40) : pal::Muted, Align::Center);
+        for (size_t i = 0; i < tabs.size(); ++i) {
+            const bool focused = static_cast<int>(i) == tab;
+            g.round(px, 66, widths[i], 38, 19, focused ? rgb(255, 255, 255) : rgb(255, 255, 255, 26));
+            g.text(tabs[i].label, px + widths[i] / 2, 74, BodyStrong, focused ? rgb(10, 20, 40) : pal::Muted,
+                   Align::Center);
             const float left = std::max(px, 60.0f), right = std::min(px + widths[i], 60 + railW);
             if (right > left) {
-                hit(left, 62, right - left, 46, [this, i] {
-                    if (systemFocus != static_cast<int>(i)) {
-                        systemFocus = static_cast<int>(i);
-                        gameFocus = 0;
-                        gameScroll = 0;
-                    }
-                });
+                const std::string key = tabs[i].key;
+                hit(left, 62, right - left, 46, [this, key] { chooseGamesTab(key); });
             }
             px += widths[i] + 10;
         }
@@ -3096,22 +3479,37 @@ struct App::State {
         hit(10, 60, 50, 50, [this] { inject(Button::L); });
         hit(900, 60, 60, 50, [this] { inject(Button::R); });
 
+        const int count = static_cast<int>(gameView.size());
+        if (count == 0) {
+            const char *en = "Nothing here yet.", *pt = "Nada aqui ainda.";
+            if (gamesTabKey == "recent") {
+                en = "Games you open from EXP VITA show up here, the last one first.";
+                pt = "Os jogos que você abrir pelo EXP VITA aparecem aqui, o último primeiro.";
+            } else if (gamesTabKey == "fav" || gamesTabKey.compare(0, 2, "c:") == 0) {
+                en = "Empty. On a game, press △ (details) → Collections to add it.";
+                pt = "Vazia. Num jogo, aperte △ (detalhes) → Coleções para adicionar.";
+            }
+            g.icon(gamesTabKey == "fav" ? "star" : gamesTabKey == "recent" ? "clock" : "layout-grid", 44, 140,
+                   40, pal::Faint);
+            g.paragraph(L(en, pt), 100, 146, Body, pal::Muted, 760, 3);
+        }
+
         // The covers.
-        const library::System &system = systems[systemFocus];
-        const int count = static_cast<int>(system.games.size());
         const float top = 122, bottom = 500, tile = 140, gapX = 34, rowH = 184;
         const float left = (960 - (GameColumns * tile + (GameColumns - 1) * gapX)) / 2;
         const int focusRow = gameFocus / GameColumns;
-        const float wantedScroll =
-            std::max(0.0f, std::min(focusRow * rowH - (bottom - top - rowH) / 2,
-                                    ((count - 1) / GameColumns + 1) * rowH - (bottom - top)));
+        const float wantedScroll = std::max(
+            0.0f, std::min(focusRow * rowH - (bottom - top - rowH) / 2,
+                           ((count - 1) / GameColumns + 1) * rowH - (bottom - top)));
         gameScroll = approach(gameScroll, std::max(0.0f, wantedScroll), dt);
         SDL_Rect area{0, static_cast<int>(top) - 10, 960, static_cast<int>(bottom - top) + 20};
         SDL_RenderSetClipRect(g.renderer(), &area);
         const int firstRow = std::max(0, static_cast<int>(gameScroll / rowH) - 1);
         const int lastRow = firstRow + static_cast<int>((bottom - top) / rowH) + 3;
         for (int i = firstRow * GameColumns; i < std::min(count, lastRow * GameColumns); ++i) {
-            const library::Game &game = system.games[i];
+            const GameRef ref = gameView[i];
+            const library::System &system = systems[ref.system];
+            const library::Game &game = system.games[ref.game];
             const float x = left + (i % GameColumns) * (tile + gapX);
             const float y = top + 6 + (i / GameColumns) * rowH - gameScroll;
             const bool focused = i == gameFocus;
@@ -3121,44 +3519,629 @@ struct App::State {
                 const float top2 = std::max(y, top - 10), bottom2 = std::min(y + tile + 34, bottom + 10);
                 if (bottom2 > top2) {
                     hit(x, top2, tile, bottom2 - top2, [this, i] {
-                        if (gameFocus == i) {
-                            inject(confirmButton());
-                        } else {
-                            gameFocus = i;
-                        }
+                        if (gameFocus == i) inject(confirmButton());
+                        else gameFocus = i;
                     });
                 }
             }
-            if (focused) {
-                g.glow(x, y, tile, tile, 16, pal::Accent, 14);
-            }
+            if (focused) g.glow(x, y, tile, tile, 16, pal::Accent, 14);
             g.round(x, y, tile, tile, 16, rgb(255, 255, 255, focused ? 40 : 18));
-            int w = 0, h = 0;
-            SDL_Texture *cover =
-                game.cover.empty() ? nullptr : g.picture(game.cover, 192, w, h);
-            if (cover != nullptr && w > 0 && h > 0) {
-                const float inner = tile - 12;
-                const float scale = std::min(inner / w, inner / h);
-                g.drawPicture(cover, x + (tile - w * scale) / 2, y + (tile - h * scale) / 2,
-                              w * scale, h * scale);
-            } else {
-                g.icon(system.kind == library::Kind::RetroArch ? "gamepad-2" : "joystick",
-                       x + tile / 2 - 30, y + tile / 2 - 30, 60, pal::Faint);
-                if (game.cover.empty()) {
-                    g.paragraph(game.title, x + 12, y + tile - 46, Tiny, pal::Muted,
-                                static_cast<int>(tile - 24), 2);
-                }
-            }
-            if (focused) {
-                g.outline(x, y, tile, tile, 16, 3, rgb(255, 255, 255, 240));
-            }
+            drawCover(game, system.kind, x, y, tile, game.cover.empty());
+            if (focused) g.outline(x, y, tile, tile, 16, 3, rgb(255, 255, 255, 240));
             g.text(game.title, x + tile / 2, y + tile + 10, focused ? BodyStrong : Small,
                    focused ? pal::Text : pal::Muted, Align::Center, static_cast<int>(tile + gapX));
         }
         SDL_RenderSetClipRect(g.renderer(), nullptr);
 
-        drawHints({{confirmButton(), L("Play", "Jogar")},
-                   {Button::Triangle, L("Options", "Opções")},
+        std::vector<Hint> hints;
+        if (count > 0) {
+            hints.push_back({confirmButton(), L("Play", "Jogar")});
+            hints.push_back({Button::Triangle, L("Details", "Detalhes")});
+        }
+        if (gamesTabKey == "retro" && retroSystems.size() > 1) {
+            hints.push_back({Button::Square, L("System", "Sistema")});
+        }
+        hints.push_back({Button::Start, L("Options", "Opções")});
+        hints.push_back({backButton(), L("Back", "Voltar")});
+        drawHints(hints);
+    }
+
+    // ------------------------------------------------------------ game details
+    //
+    // △ on a game: About (play, what it needs), Performance (VitaGrafix,
+    // PSVshell), Saves (copies kept by EXP VITA, Apollo) and Collections.
+
+    struct Detail {
+        library::System system; // without its games
+        library::Game game;
+        std::string key;
+        bool vitaApp = false; // installed on the Vita (has a title ID of its own)
+        bool hasEntry = false;
+        catalog::Entry entry;
+        std::vector<requirements::Item> needs;
+        // VitaGrafix: 0 not for this game, 1 not installed, 2 game not in its list, 3 ready
+        int vgState = 0;
+        bool vgEnabled = false;
+        vitagrafix::Support vgSupport;
+        vitagrafix::Settings vgSettings;
+        // PSVshell: 0 not for this game, 1 not installed, 2 a profile of another version, 3 ready
+        int shellState = 0;
+        psvshell::Profile profile;
+        // Saves
+        bool savesSupported = false;
+        std::string saveId, saveRoot;
+        std::vector<std::string> saveFolders;
+        std::vector<saves::Copy> copies;
+    };
+
+    Detail detail;
+
+    struct DetailRow {
+        std::string icon, label, value;
+        Color valueColor = pal::Muted;
+        int status = 0; // 1 there, -1 missing: the icon and label are lit
+        bool header = false;
+        std::function<void()> confirm, left, right;
+        bool selectable() const { return !header && (confirm || left || right); }
+    };
+
+    static std::string vitaGrafixFolder() { return platform::mainRoot() + "/data/VitaGrafix"; }
+    static std::string psvshellFolder() { return platform::systemRoot() + "/data/PSVshell"; }
+    static std::string savesFolder() { return platform::dataFolder() + "/saves"; }
+    static constexpr const char *ApolloTitleId = "NP0APOLLO";
+
+    // "ux0:data/x" as a path this program can open (a folder on a PC).
+    static std::string realPath(const std::string &path)
+    {
+        if (path.compare(0, 4, "ux0:") == 0) {
+            std::string rest = path.substr(4);
+            while (!rest.empty() && rest[0] == '/') rest.erase(0, 1);
+            return platform::mainRoot() + "/" + rest;
+        }
+        return path;
+    }
+
+    void openDetails(const GameRef &ref, Screen from)
+    {
+        if (ref.system < 0 || ref.system >= static_cast<int>(systems.size())) return;
+        detailRef = ref;
+        detailFrom = from;
+        detailTab = 0;
+        detailFocus = 0;
+        detailScroll = 0;
+        loadDetail();
+        screen = Screen::GameInfo;
+    }
+
+    void loadDetail()
+    {
+        Detail d;
+        const library::System &system = systems[detailRef.system];
+        d.system = library::System{system.id, system.label, system.folder, system.core, system.kind, {}};
+        d.game = system.games[detailRef.game];
+        d.key = library::keyOf(system, d.game);
+        d.vitaApp = system.kind == library::Kind::Vita || system.kind == library::Kind::Homebrew;
+        if (d.vitaApp) {
+            for (const catalog::Entry &e : storeVita) {
+                if (!e.titleId.empty() && e.titleId == d.game.titleId) {
+                    d.entry = e;
+                    d.hasEntry = true;
+                    break;
+                }
+            }
+        }
+        std::string config;
+        const std::string configPath = requirements::activeConfig(platform::mainRoot(), platform::systemRoot());
+        if (!configPath.empty()) fs::readFile(configPath, config);
+        const std::set<std::string> plugins = requirements::enabledPlugins(config);
+        if (d.hasEntry && !d.entry.requirements.empty()) {
+            d.needs = requirements::check(d.entry.requirements, plugins, platform::systemRoot(),
+                                          [](const std::string &path) { return fileops::exists(realPath(path)); });
+        }
+        if (d.vitaApp) {
+            // VitaGrafix: its list of games is read once.
+            const std::string patchlist = vitaGrafixFolder() + "/patchlist.txt";
+            if (!vgListRead && fs::fileExists(patchlist)) {
+                std::string text;
+                fs::readFile(patchlist, text);
+                vgList = vitagrafix::parsePatchlist(text);
+                vgListRead = true;
+            }
+            if (!fs::fileExists(patchlist)) {
+                d.vgState = 1;
+            } else {
+                const auto found = vgList.find(d.game.titleId);
+                d.vgState = found == vgList.end() ? 2 : 3;
+                if (found != vgList.end()) d.vgSupport = found->second;
+                d.vgEnabled = plugins.count("vitagrafix.suprx") != 0;
+                std::string text;
+                fs::readFile(vitaGrafixFolder() + "/config.txt", text);
+                d.vgSettings = vitagrafix::read(text, d.game.titleId);
+            }
+            // PSVshell
+            if (plugins.count("psvshell.skprx") == 0 && !fs::directoryExists(psvshellFolder())) {
+                d.shellState = 1;
+            } else {
+                std::string bytes;
+                const std::string file = psvshellFolder() + "/profiles/" + d.game.titleId;
+                d.shellState = 3;
+                if (fs::readFile(file, bytes) && !psvshell::decode(bytes, d.profile)) d.shellState = 2;
+            }
+            d.savesSupported = true;
+            d.saveId = d.game.titleId;
+            d.saveRoot = platform::mainRoot() + "/user/00/savedata";
+        } else if (system.kind == library::Kind::Psp && !d.game.titleId.empty()) {
+            d.savesSupported = true;
+            d.saveId = d.game.titleId;
+            d.saveRoot = pspemuOf(d.game.path) + "/PSP/SAVEDATA";
+        }
+        if (d.savesSupported) {
+            d.saveFolders = saves::folders(d.saveRoot, d.saveId, system.kind == library::Kind::Psp);
+            d.copies = saves::copies(savesFolder(), d.saveId);
+        }
+        detail = d;
+    }
+
+    static const char *detailTabName(int tab)
+    {
+        switch (tab) {
+        case 0: return L("About", "Sobre");
+        case 1: return L("Performance", "Desempenho");
+        case 2: return "Saves";
+        default: return L("Collections", "Coleções");
+        }
+    }
+    static constexpr int DetailTabs = 4;
+
+    // Picks the value after (step 1) or before (-1) current in a list.
+    static std::string cycle(const std::vector<std::string> &list, const std::string &current, int step)
+    {
+        int at = -1;
+        for (size_t i = 0; i < list.size(); ++i) {
+            if (list[i] == current) at = static_cast<int>(i);
+        }
+        if (at < 0) return list[0];
+        const int n = static_cast<int>(list.size());
+        return list[((at + step) % n + n) % n];
+    }
+
+    void saveVitaGrafix(const vitagrafix::Settings &settings)
+    {
+        const std::string path = vitaGrafixFolder() + "/config.txt";
+        std::string text;
+        fs::readFile(path, text);
+        if (!fs::writeFile(path, vitagrafix::write(text, detail.game.titleId, settings, detail.vgSupport))) {
+            say(L("Could not save VitaGrafix's settings.", "Não deu para salvar os ajustes do VitaGrafix."), false);
+            return;
+        }
+        detail.vgSettings = settings;
+        say(L("Saved. It counts the next time the game opens.", "Salvo. Vale na próxima vez que o jogo abrir."));
+    }
+
+    void savePsvshell(const psvshell::Profile &profile)
+    {
+        const std::string folder = psvshellFolder() + "/profiles";
+        const std::string file = folder + "/" + detail.game.titleId;
+        bool any = false;
+        for (int mhz : profile.mhz) any = any || mhz > 0;
+        bool ok = true;
+        if (!any) {
+            if (fs::fileExists(file)) ok = fs::removeFile(file);
+        } else {
+            fs::makeDirectories(folder);
+            ok = fs::writeFile(file, psvshell::encode(profile));
+        }
+        if (!ok) {
+            say(L("Could not save the PSVshell profile.", "Não deu para salvar o perfil do PSVshell."), false);
+            return;
+        }
+        detail.profile = profile;
+        say(L("Saved. It counts the next time the game opens.", "Salvo. Vale na próxima vez que o jogo abrir."));
+    }
+
+    void backupSaves()
+    {
+        const std::vector<std::string> folders = detail.saveFolders;
+        const std::string id = detail.saveId;
+        const std::string stamp = saves::stamp(static_cast<int64_t>(std::time(nullptr)) + platform::utcOffsetSeconds());
+        run(L("Copying the saves", "Copiando os saves"),
+            [folders, id, stamp](Job &job) {
+                FileProgress observer(job);
+                const auto result = saves::backup(folders, savesFolder(), id, stamp, observer);
+                job.ok = result.status == fileops::Status::Ok;
+                job.message = result.status == fileops::Status::Cancelled ? L("Stopped.", "Interrompido.") : result.message;
+            },
+            [this](Job &job) {
+                loadDetail();
+                if (job.ok) say(L("Copy made.", "Cópia feita."));
+                else tell(L("No copy made", "Cópia não feita"), job.message, false);
+            });
+    }
+
+    void copyOptions(const saves::Copy &copy)
+    {
+        ask(copy.name,
+            std::string(L("Put this copy back? The game's current save is replaced by it. Close the game first.",
+                          "Voltar esta cópia? O save atual do jogo é trocado por ela. Feche o jogo antes.")) +
+                (detail.vitaApp ? L("\n\nA Vita save only works on this console and account.",
+                                    "\n\nSave de Vita só funciona neste console e nesta conta.")
+                                : ""),
+            {L("Restore", "Restaurar"), L("Delete the copy", "Apagar a cópia"), L("Cancel", "Cancelar")},
+            [this, copy](int choice) {
+                if (choice == 0) {
+                    const std::string root = detail.saveRoot;
+                    run(L("Restoring the save", "Restaurando o save"),
+                        [copy, root](Job &job) {
+                            FileProgress observer(job);
+                            const auto result = saves::restore(copy, root, observer);
+                            job.ok = result.status == fileops::Status::Ok;
+                            job.message = result.message;
+                        },
+                        [this](Job &job) {
+                            loadDetail();
+                            if (job.ok) say(L("Save restored.", "Save restaurado."));
+                            else tell(L("Not restored", "Não restaurado"), job.message, false);
+                        });
+                } else if (choice == 1) {
+                    run(L("Deleting the copy", "Apagando a cópia"),
+                        [copy](Job &job) {
+                            FileProgress observer(job);
+                            uint64_t done = 0;
+                            job.ok = fileops::remove(copy.path, observer, done, 0).status == fileops::Status::Ok;
+                        },
+                        [this](Job &) { loadDetail(); });
+                }
+            },
+            "save");
+    }
+
+    std::vector<DetailRow> detailRows()
+    {
+        std::vector<DetailRow> rows;
+        const Detail &d = detail;
+        auto header = [&rows](const std::string &label) {
+            DetailRow row;
+            row.header = true;
+            row.label = label;
+            rows.push_back(row);
+        };
+        auto info = [&rows](const std::string &icon, const std::string &label, const std::string &value = "",
+                            Color color = pal::Muted, std::function<void()> confirm = nullptr, int status = 0) {
+            DetailRow row;
+            row.status = status;
+            row.icon = icon;
+            row.label = label;
+            row.value = value;
+            row.valueColor = color;
+            row.confirm = std::move(confirm);
+            rows.push_back(row);
+        };
+        if (detailTab == 0) {
+            const library::System system = d.system;
+            const library::Game game = d.game;
+            info("play", L("Play", "Jogar"), "", pal::Muted, [this, system, game] { launchGame(system, game); });
+            const std::string where = !game.path.empty() ? game.path
+                                      : d.vitaApp         ? platform::mainRoot() + "/app/" + game.titleId
+                                                          : "";
+            if (!where.empty() && fileops::exists(where)) {
+                info("folder-open", L("Show in Files", "Mostrar em Arquivos"), "", pal::Muted, [this, where] {
+                    screen = Screen::Files;
+                    parts = platform::partitions();
+                    cwd = parentOf(where);
+                    reload(baseName(where));
+                    fileScroll = fileFocus * RowHeight;
+                });
+            }
+            if (!game.coverUrl.empty() && !fileops::exists(game.coverFile)) {
+                const library::System one{system.id, "", "", "", system.kind, {game}};
+                info("image", L("Download the cover", "Baixar a capa"), "", pal::Muted,
+                     [this, one] { downloadCovers({one}); });
+            }
+            if (!d.needs.empty()) {
+                header(L("What it needs", "O que ele precisa"));
+                bool missingPlugin = false;
+                for (const requirements::Item &item : d.needs) {
+                    missingPlugin = missingPlugin || (item.plugin && !item.present);
+                    info(item.present ? "circle-check" : "circle-x", item.label,
+                         item.present ? (item.plugin ? L("Enabled", "Ativo") : L("Found", "Encontrado"))
+                                      : (item.plugin ? L("Not enabled", "Não ativo") : L("Missing", "Falta")),
+                         item.present ? pal::Good : pal::Bad, nullptr, item.present ? 1 : -1);
+                }
+                if (missingPlugin) {
+                    info("info", L("How to add plugins", "Como instalar plugins"), "", pal::Muted, [this] {
+                        tell(L("Plugins", "Plugins"),
+                             L("Install them with AutoPlugin II (in the Store) or as their authors explain, "
+                               "then restart the Vita. EXP VITA does not edit the kernel section of "
+                               "taiHEN's config.",
+                               "Instale pelo AutoPlugin II (na Loja) ou como os autores explicam, e reinicie "
+                               "o Vita. O EXP VITA não mexe na parte de kernel do config do taiHEN."),
+                             true);
+                    });
+                }
+            }
+        } else if (detailTab == 1) {
+            if (!d.vitaApp) {
+                info("info", L("Only for games and apps installed on the Vita.",
+                               "Só para jogos e apps instalados no Vita."));
+                return rows;
+            }
+            header(L("VitaGrafix: resolution and frame rate", "VitaGrafix: resolução e FPS"));
+            if (d.vgState == 1) {
+                info("circle-x", L("VitaGrafix is not installed", "O VitaGrafix não está instalado"));
+            } else if (d.vgState == 2) {
+                info("info", L("This game is not in VitaGrafix's list", "Este jogo não está na lista do VitaGrafix"));
+            } else {
+                if (!d.vgEnabled) {
+                    info("triangle-exclamation-point", L("The plugin is not enabled in taiHEN's config",
+                                                         "O plugin não está ativo no config do taiHEN"),
+                         "", pal::Warn);
+                }
+                auto option = [this, &rows](const std::string &label, const std::vector<std::string> &list,
+                                            std::string vitagrafix::Settings::*field) {
+                    DetailRow row;
+                    row.icon = "gauge";
+                    row.label = label;
+                    const std::string value = detail.vgSettings.*field;
+                    row.value = value.empty() ? L("Game's own", "Do jogo") : value;
+                    row.valueColor = value.empty() ? pal::Muted : pal::Accent;
+                    auto step = [this, list, field](int by) {
+                        vitagrafix::Settings next = detail.vgSettings;
+                        next.*field = cycle(list, next.*field, by);
+                        saveVitaGrafix(next);
+                    };
+                    row.left = [step] { step(-1); };
+                    row.right = [step] { step(1); };
+                    row.confirm = row.right;
+                    rows.push_back(row);
+                };
+                if (d.vgSupport.ib || d.vgSupport.fb)
+                    option(L("Resolution", "Resolução"), vitagrafix::resolutions(), &vitagrafix::Settings::resolution);
+                if (d.vgSupport.fps) option("FPS", vitagrafix::framerates(), &vitagrafix::Settings::fps);
+                if (d.vgSupport.msaa) option("MSAA", vitagrafix::msaaModes(), &vitagrafix::Settings::msaa);
+            }
+            header(L("PSVshell: clocks", "PSVshell: clock"));
+            if (d.shellState == 1) {
+                info("circle-x", L("PSVshell is not installed", "O PSVshell não está instalado"));
+            } else if (d.shellState == 2) {
+                info("info", L("Its profile is from another PSVshell version: change it in PSVshell",
+                               "O perfil é de outra versão do PSVshell: ajuste pelo próprio PSVshell"));
+            } else {
+                const char *names[] = {"CPU", "GPU", "BUS", "XBAR"};
+                for (int device = 0; device < psvshell::DeviceCount; ++device) {
+                    DetailRow row;
+                    row.icon = "cpu";
+                    row.label = names[device];
+                    const int mhz = d.profile.mhz[device];
+                    const auto dev = static_cast<psvshell::Device>(device);
+                    row.value = mhz > 0 ? std::to_string(mhz) + " MHz"
+                                        : std::string(L("Default", "Padrão")) + " (" +
+                                              std::to_string(psvshell::defaultMhz(dev)) + ")";
+                    if (dev == psvshell::Cpu && mhz == 500) row.value += L(" overclock", " overclock");
+                    row.valueColor = mhz > 0 ? pal::Accent : pal::Muted;
+                    auto step = [this, device](int by) {
+                        std::vector<int> choices{0};
+                        const auto &list = psvshell::steps(static_cast<psvshell::Device>(device));
+                        choices.insert(choices.end(), list.begin(), list.end());
+                        int at = 0;
+                        for (size_t i = 0; i < choices.size(); ++i) {
+                            if (choices[i] == detail.profile.mhz[device]) at = static_cast<int>(i);
+                        }
+                        const int n = static_cast<int>(choices.size());
+                        psvshell::Profile next = detail.profile;
+                        next.mhz[device] = choices[((at + by) % n + n) % n];
+                        savePsvshell(next);
+                    };
+                    row.left = [step] { step(-1); };
+                    row.right = [step] { step(1); };
+                    row.confirm = row.right;
+                    rows.push_back(row);
+                }
+            }
+        } else if (detailTab == 2) {
+            if (!d.savesSupported) {
+                info("info", d.system.kind == library::Kind::RetroArch
+                                 ? L("RetroArch keeps its saves in ux0:data/retroarch/savefiles.",
+                                     "O RetroArch guarda os saves em ux0:data/retroarch/savefiles.")
+                                 : L("No save folder known for this game.", "Pasta de save desconhecida para este jogo."));
+            } else {
+                info("save", L("Make a copy now", "Fazer uma cópia agora"),
+                     d.saveFolders.empty() ? L("No save yet", "Ainda sem save") : "", pal::Faint,
+                     d.saveFolders.empty() ? std::function<void()>() : std::function<void()>([this] { backupSaves(); }));
+                if (!d.copies.empty()) header(L("Copies", "Cópias"));
+                for (const saves::Copy &copy : d.copies) {
+                    info("rotate-ccw-clock", copy.name, sizeText(copy.bytes), pal::Muted,
+                         [this, copy] { copyOptions(copy); });
+                }
+            }
+            header("Apollo Save Tool");
+            if (platform::appInstalled(ApolloTitleId)) {
+                info("app-window", L("Open Apollo Save Tool", "Abrir o Apollo Save Tool"), "", pal::Muted, [this] {
+                    std::string error;
+                    if (platform::launchUri(std::string("psgm:play?titleid=") + ApolloTitleId, error)) quit = true;
+                    else say(error, false);
+                });
+            } else {
+                info("shopping-bag", L("Find it in the Store", "Procurar na Loja"),
+                     L("for cheats, import and export", "para cheats, importar e exportar"), pal::Faint, [this] {
+                         storeSearch = "Apollo";
+                         storeTab = 0;
+                         storeFocus = 0;
+                         storeViewDirty = true;
+                         go(Screen::Store);
+                     });
+            }
+        } else {
+            const std::string key = d.key;
+            auto member = [this, &rows, key](const std::string &name, const std::string &label, const std::string &icon) {
+                DetailRow row;
+                const bool in = book.contains(name, key);
+                row.icon = icon;
+                row.label = label;
+                row.value = in ? L("In it", "Está nela") : "";
+                row.valueColor = pal::Good;
+                row.confirm = [this, name, key] {
+                    book.toggle(name, key);
+                    gameViewDirty = true;
+                };
+                rows.push_back(row);
+            };
+            member(collections::Favorites, L("Favorites", "Favoritos"), "star");
+            for (const std::string &name : book.names()) {
+                member(name, name, book.contains(name, key) ? "square-check" : "square");
+            }
+            info("list-plus", L("New collection…", "Nova coleção…"), "", pal::Muted, [this, key] { newCollection(key); });
+        }
+        return rows;
+    }
+
+    void detailInput()
+    {
+        if (pressed(backButton())) {
+            screen = detailFrom;
+            gameViewDirty = true;
+            return;
+        }
+        int nextTab = detailTab;
+        if (pressed(Button::L)) nextTab = (detailTab + DetailTabs - 1) % DetailTabs;
+        if (pressed(Button::R)) nextTab = (detailTab + 1) % DetailTabs;
+        if (nextTab != detailTab) {
+            detailTab = nextTab;
+            detailFocus = 0;
+            detailScroll = 0;
+        }
+        std::vector<DetailRow> rows = detailRows();
+        const int count = static_cast<int>(rows.size());
+        auto selectable = [&rows](int i) { return rows[i].selectable(); };
+        // The focus is always on a row that does something, when there is one.
+        // (A touch on a section title lands on it: nothing is chosen then.)
+        if (detailFocus >= count || (count > 0 && !selectable(detailFocus))) {
+            const bool touchedTitle = detailFocus < count && pressed(confirmButton());
+            int found = -1;
+            for (int i = std::max(0, std::min(detailFocus, count - 1)); i < count && found < 0; ++i)
+                if (selectable(i)) found = i;
+            for (int i = std::min(detailFocus, count - 1); i >= 0 && found < 0; --i)
+                if (selectable(i)) found = i;
+            detailFocus = std::max(0, found);
+            if (touchedTitle) return;
+        }
+        if (repeated(Button::Down)) {
+            for (int i = detailFocus + 1; i < count; ++i)
+                if (selectable(i)) { detailFocus = i; break; }
+        }
+        if (repeated(Button::Up)) {
+            for (int i = detailFocus - 1; i >= 0; --i)
+                if (selectable(i)) { detailFocus = i; break; }
+        }
+        if (count == 0 || !selectable(detailFocus)) return;
+        const DetailRow &row = rows[detailFocus];
+        if (repeated(Button::Left) && row.left) { row.left(); return; }
+        if (repeated(Button::Right) && row.right) { row.right(); return; }
+        if (pressed(confirmButton()) && row.confirm) { row.confirm(); return; }
+        if (pressed(Button::Square)) launchGame(detail.system, detail.game);
+    }
+
+    void drawGameInfo()
+    {
+        const Detail &d = detail;
+        drawTopBar(d.game.title);
+        // The game, on the left.
+        const float lx = 30, ly = 70, cs = 240;
+        g.round(lx, ly, cs, cs, 18, rgb(255, 255, 255, 18));
+        drawCover(d.game, d.system.kind, lx, ly, cs, false);
+        float ty = ly + cs + 14;
+        ty += g.paragraph(d.game.title, lx, ty, Heading, pal::Text, static_cast<int>(cs), 2, 1.15f) + 4;
+        std::string sub = d.system.label;
+        if (d.vitaApp && !d.game.titleId.empty()) sub += "  ·  " + d.game.titleId;
+        g.text(sub, lx, ty, Small, pal::Muted, Align::Left, static_cast<int>(cs));
+        ty += 24;
+        const std::string played = playedText(d.key);
+        if (!played.empty()) g.text(played, lx, ty, Small, pal::Faint);
+        pill(L("Play", "Jogar"), lx, 440, true, [this] { launchGame(detail.system, detail.game); });
+
+        // The tabs and their rows, on the right.
+        const float cx = 296, cy = 66, cw = 636, ch = 428;
+        card(cx, cy, cw, ch);
+        float tx = cx + 52;
+        drawGlyph(Button::L, cx + 18, cy + 18);
+        hit(cx + 8, cy + 8, 40, 46, [this] { inject(Button::L); });
+        for (int i = 0; i < DetailTabs; ++i) {
+            const std::string name = detailTabName(i);
+            const float w = g.textWidth(name, BodyStrong) + 30;
+            const bool on = i == detailTab;
+            g.round(tx, cy + 16, w, 34, 17, on ? rgb(255, 255, 255) : rgb(255, 255, 255, 26));
+            g.text(name, tx + w / 2, cy + 22, BodyStrong, on ? rgb(10, 20, 40) : pal::Muted, Align::Center);
+            hit(tx, cy + 12, w, 42, [this, i] {
+                detailTab = i;
+                detailFocus = 0;
+                detailScroll = 0;
+            });
+            tx += w + 8;
+        }
+        drawGlyph(Button::R, tx + 4, cy + 18);
+        hit(tx - 4, cy + 8, 40, 46, [this] { inject(Button::R); });
+
+        const float px = cx + 22, pw = cw - 44;
+        float top = cy + 66;
+        if (detailTab == 0) {
+            if (d.hasEntry) {
+                std::string facts = d.entry.author;
+                if (!d.entry.version.empty()) facts += (facts.empty() ? "" : "  ·  ") + d.entry.version;
+                if (!d.entry.genres.empty()) facts += "  ·  " + d.entry.genres;
+                g.text(facts, px, top, SmallStrong, pal::Text, Align::Left, static_cast<int>(pw));
+                top += 24;
+                if (!d.entry.description.empty()) {
+                    top += g.paragraph(d.entry.description, px, top, Small, pal::Muted, static_cast<int>(pw), 2) + 4;
+                }
+                g.text(std::string(L("Catalog: ", "Catálogo: ")) + d.entry.sources, px, top, Tiny, pal::Faint);
+                top += 22;
+            } else if (d.system.kind == library::Kind::RetroArch) {
+                top += g.paragraph(std::string(L("Opens in RetroArch with ", "Abre no RetroArch com ")) + d.system.core +
+                                       ".\n" + d.game.path,
+                                   px, top, Small, pal::Muted, static_cast<int>(pw), 3) + 8;
+            } else if (!d.game.path.empty()) {
+                top += g.paragraph(d.game.path, px, top, Small, pal::Muted, static_cast<int>(pw), 2) + 8;
+            }
+        } else {
+            const char *en = "", *pt = "";
+            if (detailTab == 1) {
+                en = "Changes are saved in the plugins' own settings and count the next time the game opens. ◄ ► change a value.";
+                pt = "As mudanças vão para os ajustes dos próprios plugins e valem na próxima vez que o jogo abrir. ◄ ► mudam o valor.";
+            } else if (detailTab == 2) {
+                en = "Copies are kept in ux0:data/EXPVITA/saves. Close the game before restoring one.";
+                pt = "As cópias ficam em ux0:data/EXPVITA/saves. Feche o jogo antes de restaurar.";
+            } else {
+                en = "Collections show up as tabs in Games.";
+                pt = "As coleções aparecem como abas em Jogos.";
+            }
+            top += g.paragraph(L(en, pt), px, top, Small, pal::Muted, static_cast<int>(pw), 2) + 10;
+        }
+        std::vector<DetailRow> rows = detailRows();
+        const int count = static_cast<int>(rows.size());
+        detailFocus = std::max(0, std::min(detailFocus, count - 1));
+        bool anySelectable = false;
+        for (const DetailRow &row : rows) anySelectable = anySelectable || row.selectable();
+        noFocus = -1;
+        drawList(count, anySelectable ? detailFocus : noFocus, detailScroll, px - 6, top, pw - 6, cy + ch - 14 - top,
+                 [this, &rows](int i, float x, float y, float w, bool focused) {
+                     const DetailRow &row = rows[i];
+                     if (row.header) {
+                         g.text(row.label, x + 10, y + 18, SmallStrong, pal::Faint);
+                         return;
+                     }
+                     if (!row.icon.empty()) {
+                         g.icon(row.icon, x + 12, y + 12, 22,
+                                row.status != 0 ? row.valueColor : focused ? pal::Text : pal::Muted);
+                     }
+                     const bool actionable = row.selectable();
+                     g.text(row.label, x + 46, y + 11, focused ? BodyStrong : Body,
+                            actionable || row.status != 0 ? pal::Text : pal::Muted,
+                            Align::Left, static_cast<int>(w * 0.62f));
+                     std::string value = row.value;
+                     if (row.left && focused) value = "‹  " + value + "  ›";
+                     g.text(value, x + w - 14, y + 13, Small, row.valueColor, Align::Right, static_cast<int>(w * 0.4f));
+                 });
+        drawHints({{confirmButton(), L("Choose", "Escolher")},
+                   {Button::Square, L("Play", "Jogar")},
                    {backButton(), L("Back", "Voltar")}});
     }
 
@@ -3167,7 +4150,7 @@ struct App::State {
     static const char *storeTabName(int tab)
     {
         switch (tab) {
-        case 0: return L("Popular", "Populares");
+        case 0: return L("All", "Todos");
         case 1: return L("Games", "Jogos");
         case 2: return L("Ports", "Ports");
         case 3: return L("Utilities", "Utilitários");
@@ -3177,29 +4160,64 @@ struct App::State {
     }
     static constexpr int StoreTabs = 6;
 
+    const char *storeSortName() const
+    {
+        switch (storeSort) {
+        case 1: return L("newest", "mais novos");
+        case 2: return L("A to Z", "A a Z");
+        case 3: return L("smallest", "menores");
+        default: return L("most downloaded", "mais baixados");
+        }
+    }
+
+    // The three Vita catalogs (and VitaHomebrewDB's PSP list) as one store.
+    // Without network, only the copies saved last time are read: that is
+    // what opening EXP VITA does, for the Ports tab; the Store itself asks
+    // the network once a session.
     static void *storeLoop(void *self)
     {
         State &state = *static_cast<State *>(self);
         const std::string folder = platform::dataFolder() + "/store";
         fs::makeDirectories(folder);
-        std::vector<catalog::Entry> vita, pspApps;
-        std::string error;
-        bool cachedVita = false, cachedPsp = false;
+        const bool network = state.storeNetwork;
         const std::string ca = state.service.caFile();
-        const bool okVita = store::load(store::VitaListUrl, folder + "/apps.json", ca, vita, error, cachedVita);
-        store::load(store::PspListUrl, folder + "/psp_apps.json", ca, pspApps, error, cachedPsp);
+        std::string error;
+        bool anyCached = false, anyOk = false;
+        auto one = [&](store::Source source, const std::string &url, const std::string &cache,
+                       std::vector<catalog::Entry> &apps) {
+            bool cached = false;
+            bool ok;
+            if (network) {
+                ok = store::load(source, url, cache, ca, apps, error, cached);
+            } else {
+                std::string text;
+                ok = fs::readFile(cache, text) && store::read(source, text, apps);
+                cached = ok;
+            }
+            anyOk = anyOk || ok;
+            anyCached = anyCached || cached;
+        };
+        store::loadAliveAuthors(folder + "/alive_authors.json", ca, network);
+        std::vector<catalog::Entry> vhdb, neo, alivelist, pspApps;
+        one(store::Source::VitaHomebrewDB, store::VitaListUrl, folder + "/apps.json", vhdb);
+        one(store::Source::NeoVitaDB, catalog::listUrl(), folder + "/neovitadb.json", neo);
+        one(store::Source::PSVitaAlive, alive::CatalogUrl, folder + "/psvitaalive.json", alivelist);
+        one(store::Source::VitaHomebrewDB, store::PspListUrl, folder + "/psp_apps.json", pspApps);
+        std::vector<catalog::Entry> vita = store::merge({vhdb, neo, alivelist});
         std::lock_guard<std::mutex> lock(state.storeMutex);
         state.storeVitaResult.swap(vita);
         state.storePspResult.swap(pspApps);
-        state.storeErrorResult = okVita ? "" : error;
-        state.storeFromCache = cachedVita;
+        state.storeErrorResult = anyOk ? "" : (error.empty() ? "catalog" : error);
+        state.storeFromCache = network && anyCached;
         state.storeReady = true;
         return nullptr;
     }
 
-    void loadStore()
+    void loadStore(bool network)
     {
         if (storeLoading) return;
+        storeNetwork = network;
+        if (network) storeOnline = true;
         if (storeThreadStarted) {
             pthread_join(storeThread, nullptr);
             storeThreadStarted = false;
@@ -3230,6 +4248,13 @@ struct App::State {
         storeLoading = false;
         storeLoaded = true;
         storeViewDirty = true;
+        // Which installed homebrews are ports, for the Games tabs.
+        portIds.clear();
+        for (const catalog::Entry &e : storeVita) {
+            if (e.type == catalog::Type::Port && !e.titleId.empty()) portIds.insert(e.titleId);
+        }
+        gameViewDirty = true;
+        if (screen == Screen::GameInfo) loadDetail();
     }
 
     const std::vector<catalog::Entry> &storeList() const { return storeTab == 5 ? storePsp : storeVita; }
@@ -3254,6 +4279,20 @@ struct App::State {
             }
             storeView.push_back(static_cast<int>(i));
         }
+        // The lists come sorted by downloads (popular); the other orders.
+        if (storeSort == 1) {
+            std::stable_sort(storeView.begin(), storeView.end(),
+                             [&list](int a, int b) { return list[a].date > list[b].date; });
+        } else if (storeSort == 2) {
+            std::stable_sort(storeView.begin(), storeView.end(), [&list](int a, int b) {
+                return text::lower(list[a].name) < text::lower(list[b].name);
+            });
+        } else if (storeSort == 3) {
+            std::stable_sort(storeView.begin(), storeView.end(), [&list](int a, int b) {
+                const uint64_t x = list[a].size ? list[a].size : UINT64_MAX, y = list[b].size ? list[b].size : UINT64_MAX;
+                return x < y;
+            });
+        }
         storeFocus = std::min(storeFocus, std::max(0, static_cast<int>(storeView.size()) - 1));
     }
 
@@ -3276,9 +4315,23 @@ struct App::State {
         if (app.size) body += "  ·  " + sizeText(app.size);
         body += "\n\n";
         std::string about = app.description;
-        if (about.size() > 360) about = about.substr(0, 357) + "...";
+        if (about.size() > 200) about = about.substr(0, 197) + "...";
         body += about;
-        if (!pspApp && app.type == catalog::Type::Port) {
+        if (!app.requirements.empty()) {
+            // The first lines only: the details screen of the game has them all.
+            std::string needs;
+            std::istringstream lines(app.requirements);
+            std::string line;
+            int count = 0;
+            while (std::getline(lines, line) && count < 3) {
+                if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
+                if (line.size() > 90) line = line.substr(0, 87) + "...";
+                needs += (count ? "\n" : "") + line;
+                ++count;
+            }
+            if (std::getline(lines, line)) needs += "\n...";
+            body += std::string(L("\n\nIt needs:\n", "\n\nPrecisa de:\n")) + needs;
+        } else if (!pspApp && app.type == catalog::Type::Port) {
             body += L("\n\nA port: it also needs the original game's files, which only you can supply.",
                       "\n\nPort: também precisa dos arquivos do jogo original, que só você pode fornecer.");
         } else if (!app.data.empty()) {
@@ -3412,6 +4465,13 @@ struct App::State {
             storeDetails(storeList()[storeView[storeFocus]], storeTab == 5);
             return;
         }
+        if (pressed(Button::Square)) {
+            storeSort = (storeSort + 1) % 4;
+            storeFocus = 0;
+            storeScroll = 0;
+            storeViewDirty = true;
+            say(std::string(L("Order: ", "Ordem: ")) + storeSortName());
+        }
         if (pressed(Button::Triangle)) {
             std::vector<MenuItem> items;
             items.push_back({L("Search", "Buscar"), "search", true, [this] {
@@ -3430,7 +4490,7 @@ struct App::State {
                                  }});
             }
             items.push_back({L("Refresh the catalog", "Atualizar o catálogo"), "refresh-cw",
-                             !storeLoading, [this] { loadStore(); }});
+                             !storeLoading, [this] { loadStore(true); }});
             openMenu(L("Store", "Loja"), items);
         }
     }
@@ -3520,6 +4580,7 @@ struct App::State {
                 {L("Type", "Tipo"), typeName(app.type)},
                 {L("Version", "Versão"), app.version},
                 {L("Size", "Tamanho"), app.size ? sizeText(app.size) : "-"},
+                {L("Catalog", "Catálogo"), app.sources},
             };
             for (const auto &f : facts) {
                 g.text(f.first, px, py, Small, pal::Faint);
@@ -3527,13 +4588,19 @@ struct App::State {
                 py += 24;
             }
             py += 6;
-            g.paragraph(app.description, px, py, Small, pal::Muted, int(pw), 5);
+            if (!app.requirements.empty()) {
+                g.text(L("Needs", "Precisa de"), px, py, SmallStrong, pal::Warn);
+                py += 22;
+                py += g.paragraph(app.requirements, px, py, Tiny, pal::Muted, int(pw), 3) + 6;
+            }
+            g.paragraph(app.description, px, py, Small, pal::Muted, int(pw), app.requirements.empty() ? 5 : 2);
         }
         if (storeLoaded && storeFromCache) {
             g.text(L("Offline: the catalog saved last time", "Sem conexão: catálogo salvo da última vez"),
                    30, ListBottom + 2, Tiny, pal::Warn);
         }
         drawHints({{confirmButton(), L("Install", "Instalar")},
+                   {Button::Square, std::string(L("Order: ", "Ordem: ")) + storeSortName()},
                    {Button::Triangle, L("Search", "Buscar")},
                    {backButton(), L("Back", "Voltar")}});
     }
@@ -4163,9 +5230,13 @@ struct App::State {
              "VitaSDK, SDL2, libcurl, libarchive, Inter (OFL), ícones Lucide (ISC), QR Code "
              "generator (MIT)."},
             {"Shell plugin, PSP reader and updater adapted from VitaOS by Mitchell Vizensky "
-             "(GPLv3). Store: VitaHomebrewDB (MIT). Covers and PSP launcher: RetroFlow.",
+             "(GPLv3). Covers and PSP launcher: RetroFlow.",
              "Plugin, leitor de PSP e atualizador adaptados do VitaOS, de Mitchell Vizensky "
-             "(GPLv3). Loja: VitaHomebrewDB (MIT). Capas e lançador de PSP: RetroFlow."},
+             "(GPLv3). Capas e lançador de PSP: RetroFlow."},
+            {"Store: VitaHomebrewDB (MIT), NeoVitaDB, PS Vita Alive Store (curation CC BY 4.0). "
+             "Game settings for VitaGrafix and PSVshell (Electry).",
+             "Loja: VitaHomebrewDB (MIT), NeoVitaDB, PS Vita Alive Store (curadoria CC BY 4.0). "
+             "Ajustes de jogo para VitaGrafix e PSVshell (Electry)."},
             {"Free software under the GPLv3: github.com/lordMagmoon/EXPVITA",
              "Software livre sob a GPLv3: github.com/lordMagmoon/EXPVITA"},
         };
@@ -4593,6 +5664,7 @@ struct App::State {
         dt = std::max(1.0 / 240, std::min(seconds, 0.1));
         takeInspected();
         takeVpkScan();
+        takeStore(); // the catalogs read at start, for the Ports tab
         if (screen != lastScreen) {
             // Back home: the VPK count may have changed while away.
             if (screen == Screen::Home) {
@@ -4628,6 +5700,7 @@ struct App::State {
             switch (screen) {
             case Screen::Home: homeInput(); break;
             case Screen::Games: gamesInput(); break;
+            case Screen::GameInfo: detailInput(); break;
             case Screen::Store: storeInput(); break;
             case Screen::Files: filesInput(); break;
             case Screen::Downloads: downloadsInput(); break;
@@ -4645,6 +5718,7 @@ struct App::State {
         switch (screen) {
         case Screen::Home: drawHome(); break;
         case Screen::Games: drawGames(); break;
+        case Screen::GameInfo: drawGameInfo(); break;
         case Screen::Store: drawStore(); break;
         case Screen::Files: drawFiles(); break;
         case Screen::Downloads: drawDownloads(); break;

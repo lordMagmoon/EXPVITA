@@ -1,7 +1,9 @@
 #include "store.hpp"
 
+#include "alive.hpp"
 #include "fs_util.hpp"
 #include "http.hpp"
+#include "sha1.hpp"
 #include "tls.hpp"
 
 #include <curl/curl.h>
@@ -9,33 +11,193 @@
 
 #include <algorithm>
 #include <cctype>
+#include <map>
+#include <mutex>
+#include <unordered_map>
 
 namespace store {
 
-bool load(const std::string &url, const std::string &cacheFile, const std::string &caFile,
-          std::vector<catalog::Entry> &apps, std::string &error, bool &fromCache)
+namespace {
+
+std::mutex authorsMutex;
+std::map<std::string, std::string> aliveAuthors;
+
+std::string lower(std::string text)
+{
+    for (char &c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return text;
+}
+
+bool startsWith(const std::string &text, const char *prefix)
+{
+    return text.compare(0, std::char_traits<char>::length(prefix), prefix) == 0;
+}
+
+void sortByDownloads(std::vector<catalog::Entry> &apps)
+{
+    std::stable_sort(apps.begin(), apps.end(), [](const catalog::Entry &a, const catalog::Entry &b) {
+        return a.downloads > b.downloads;
+    });
+}
+
+} // namespace
+
+bool excluded(const catalog::Entry &app)
+{
+    const std::string id = lower(app.titleId), name = lower(app.name);
+    return id == "pkgj00000" || id == "pkgi00000" || name == "pkgj" || name == "pkgi" ||
+           startsWith(name, "pkgj ") || startsWith(name, "pkgi ");
+}
+
+bool read(Source source, const std::string &text, std::vector<catalog::Entry> &apps)
+{
+    if (source == Source::PSVitaAlive) {
+        std::lock_guard<std::mutex> lock(authorsMutex);
+        if (!alive::parse(text, aliveAuthors, apps)) return false;
+    } else if (!catalog::parse(text, apps)) {
+        return false;
+    }
+    const char *label = source == Source::VitaHomebrewDB ? "VitaHomebrewDB"
+                        : source == Source::NeoVitaDB    ? "NeoVitaDB"
+                                                         : "PSVitaAlive";
+    const char *iconBase = source == Source::VitaHomebrewDB ? IconBase
+                           : source == Source::NeoVitaDB    ? NeoIconBase
+                                                            : "";
+    for (catalog::Entry &e : apps) {
+        e.sources = label;
+        if (!e.icon.empty() && !startsWith(e.icon, "https://") && !startsWith(e.icon, "http://")) {
+            // A bare file name is the catalog's own icon folder.
+            e.icon = *iconBase ? std::string(iconBase) + e.icon : "";
+        }
+    }
+    // Only what can be installed from here: a link to the app itself.
+    apps.erase(std::remove_if(apps.begin(), apps.end(),
+                              [](const catalog::Entry &e) {
+                                  return !startsWith(e.url, "https://") || e.name.empty() ||
+                                         excluded(e);
+                              }),
+               apps.end());
+    sortByDownloads(apps);
+    return true;
+}
+
+bool load(Source source, const std::string &url, const std::string &cacheFile,
+          const std::string &caFile, std::vector<catalog::Entry> &apps, std::string &error,
+          bool &fromCache)
 {
     std::string json;
     fromCache = false;
     std::string netError;
-    if (http::getToString(url, json, caFile, 16u << 20, netError) && catalog::parse(json, apps)) {
+    if (http::getToString(url, json, caFile, 16u << 20, netError) && read(source, json, apps)) {
         fs::writeFile(cacheFile, json);
-    } else if (fs::readFile(cacheFile, json) && catalog::parse(json, apps)) {
+    } else if (fs::readFile(cacheFile, json) && read(source, json, apps)) {
         fromCache = true;
     } else {
         error = netError.empty() ? "catalog" : netError;
         return false;
     }
-    // Only what can be installed from here: a link to the app itself.
-    apps.erase(std::remove_if(apps.begin(), apps.end(),
-                              [](const catalog::Entry &e) {
-                                  return e.url.compare(0, 8, "https://") != 0 || e.name.empty();
-                              }),
-               apps.end());
-    std::stable_sort(apps.begin(), apps.end(), [](const catalog::Entry &a, const catalog::Entry &b) {
-        return a.downloads > b.downloads;
-    });
     return true;
+}
+
+void loadAliveAuthors(const std::string &cacheFile, const std::string &caFile, bool network)
+{
+    std::string json, error;
+    if (network && http::getToString(alive::AuthorsUrl, json, caFile, 8u << 20, error)) {
+        fs::writeFile(cacheFile, json);
+    } else if (!fs::readFile(cacheFile, json)) {
+        return;
+    }
+    auto names = alive::parseAuthors(json);
+    std::lock_guard<std::mutex> lock(authorsMutex);
+    aliveAuthors.swap(names);
+}
+
+int compareVersions(const std::string &a, const std::string &b)
+{
+    auto numbers = [](const std::string &text) {
+        std::vector<long> out;
+        for (size_t i = 0; i < text.size();) {
+            if (std::isdigit(static_cast<unsigned char>(text[i]))) {
+                size_t end = i;
+                while (end < text.size() && std::isdigit(static_cast<unsigned char>(text[end]))) ++end;
+                out.push_back(std::strtol(text.substr(i, std::min<size_t>(end - i, 9)).c_str(), nullptr, 10));
+                i = end;
+            } else {
+                ++i;
+            }
+        }
+        return out;
+    };
+    const auto x = numbers(a), y = numbers(b);
+    for (size_t i = 0; i < std::max(x.size(), y.size()); ++i) {
+        const long p = i < x.size() ? x[i] : 0, q = i < y.size() ? y[i] : 0;
+        if (p != q) return p < q ? -1 : 1;
+    }
+    // "1.0" against "" (no version): the one that has a version is newer.
+    if (x.empty() != y.empty()) return x.empty() ? -1 : 1;
+    return 0;
+}
+
+std::string keyOf(const catalog::Entry &app)
+{
+    std::string id;
+    for (char c : app.titleId) {
+        if (std::isalnum(static_cast<unsigned char>(c))) id += static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    if (id.size() == 9) return id;
+    std::string name;
+    for (char c : app.name) {
+        if (std::isalnum(static_cast<unsigned char>(c))) name += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return "n:" + name;
+}
+
+std::vector<catalog::Entry> merge(const std::vector<std::vector<catalog::Entry>> &lists)
+{
+    std::vector<catalog::Entry> out;
+    std::unordered_map<std::string, size_t> byKey;
+    auto fill = [](std::string &mine, const std::string &theirs) {
+        if (mine.empty()) mine = theirs;
+    };
+    auto mirror = [](const std::string &url) { return url.find("archive.org/") != std::string::npos; };
+    for (const auto &list : lists) {
+        for (const catalog::Entry &app : list) {
+            const std::string key = keyOf(app);
+            const auto found = byKey.find(key);
+            if (found == byKey.end()) {
+                byKey.emplace(key, out.size());
+                out.push_back(app);
+                continue;
+            }
+            catalog::Entry &have = out[found->second];
+            const int newer = compareVersions(app.version, have.version);
+            if (newer > 0 || (newer == 0 && mirror(have.url) && !mirror(app.url))) {
+                have.url = app.url;
+                have.version = app.version.empty() ? have.version : app.version;
+                if (newer > 0 || have.date.empty()) have.date = app.date;
+                if (app.size) have.size = app.size;
+            }
+            fill(have.titleId, app.titleId);
+            fill(have.author, app.author);
+            fill(have.description, app.description);
+            fill(have.icon, app.icon);
+            fill(have.requirements, app.requirements);
+            fill(have.genres, app.genres);
+            fill(have.status, app.status);
+            fill(have.page, app.page);
+            fill(have.source, app.source);
+            fill(have.id, app.id);
+            if (have.data.empty() && !app.data.empty()) {
+                have.data = app.data;
+                have.dataSize = app.dataSize;
+            }
+            if (have.type == catalog::Type::Other || app.type == catalog::Type::Port) have.type = app.type;
+            have.downloads = std::max(have.downloads, app.downloads);
+            if (have.sources.find(app.sources) == std::string::npos) have.sources += " · " + app.sources;
+        }
+    }
+    sortByDownloads(out);
+    return out;
 }
 
 std::string safeName(const std::string &name)
@@ -100,13 +262,24 @@ Icons::~Icons()
     if (started_) pthread_join(thread_, nullptr);
 }
 
+std::string Icons::localName(const std::string &url)
+{
+    uint8_t digest[20];
+    sha1::hash(url.data(), url.size(), digest);
+    static const char hex[] = "0123456789abcdef";
+    std::string name;
+    for (int i = 0; i < 10; ++i) {
+        name += hex[digest[i] >> 4];
+        name += hex[digest[i] & 15];
+    }
+    return name + ".png";
+}
+
 std::string Icons::file(const std::string &icon)
 {
-    if (icon.empty() || icon.find('/') != std::string::npos || icon.find("..") != std::string::npos) {
-        return "";
-    }
+    if (!startsWith(icon, "https://")) return "";
     std::lock_guard<std::mutex> lock(mutex_);
-    if (ready_.count(icon)) return folder_ + "/" + icon;
+    if (ready_.count(icon)) return folder_ + "/" + localName(icon);
     if (asked_.insert(icon).second) {
         queue_.push_back(icon);
     }
@@ -131,14 +304,14 @@ void *Icons::loop(void *self)
             usleep(30 * 1000);
             continue;
         }
-        const std::string path = icons.folder_ + "/" + icon;
+        const std::string path = icons.folder_ + "/" + localName(icon);
         bool ok = fs::fileExists(path);
         if (!ok) {
             if (curl == nullptr) curl = curl_easy_init();
             std::string body;
             if (curl != nullptr) {
-                const std::string url = std::string(IconBase) + icon;
-                curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+                body.clear();
+                curl_easy_setopt(curl, CURLOPT_URL, icon.c_str());
                 curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
                 curl_easy_setopt(curl, CURLOPT_USERAGENT, "EXPVITA");
                 curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);

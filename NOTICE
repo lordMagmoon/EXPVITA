@@ -38,5 +38,14 @@ VitaOS (Mitchell Vizensky, GPLv3, github.com/hotdog-face/VitaOS) — the shell
 plugin (plugin/expvita_ps.c) and its safe installer (shellplugin.cpp), the
 PSP disc reader (psp.cpp) and the RETROLNCR launch are adapted from it.
 VitaHomebrewDB (DrDecki, MIT) — the store's catalog and icons.
+PS Vita Alive Store (VegettoSan and contributors) — catalog curation and
+original metadata (ports, requirements, genres), CC BY 4.0
+(https://creativecommons.org/licenses/by/4.0/); read as published, merged
+with the other catalogs and shortened for display. Older material is CC0.
+No endorsement by PSVitaAlive, its contributors or the homebrew authors.
+VitaGrafix and PSVshell (Electry) — EXP VITA writes their per-game settings
+files in their own formats (config.txt sections; the 40-byte profile).
+Apollo Save Tool (bucanero) — opened from the Saves tab when installed.
+Lucide icons (ISC) — star, layout-grid, gauge, save, clock, cpu, list-plus.
 RetroFlow (jimbob4000) — its Adrenaline launcher (RETROLNCR) starts PSP/PS1
 games; EXP VITA writes its boot.bin the way RetroFlow does.

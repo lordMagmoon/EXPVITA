@@ -313,6 +313,12 @@ std::string urlName(const std::string &name)
     return out;
 }
 
+std::string keyOf(const System &system, const Game &game)
+{
+    if (system.kind == Kind::Vita || system.kind == Kind::Homebrew) return "id:" + game.titleId;
+    return "path:" + game.path;
+}
+
 std::string launchUri(const System &system, const Game &game)
 {
     if (system.kind == Kind::Psp) {

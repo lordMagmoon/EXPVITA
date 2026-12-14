@@ -8,10 +8,13 @@
 
 ## O que ele faz
 
+A tela inicial tem duas áreas, como no PS5 (L/R troca): **Jogos** — a Biblioteca e os últimos jogos abertos, com ✕ Jogar e △ Detalhes — e **Loja e ferramentas**.
+
 | Tela | O que faz |
 |---|---|
-| **Jogos** | Launcher: seus jogos de Vita e homebrews instalados, jogos de **PSP e PS1** do Adrenaline (ISO/CSO/ZSO/DAX em `ux0:pspemu/ISO`, EBOOT.PBP em `ux0:pspemu/PSP/GAME`, também no `uma0:`; nome e ícone lidos de dentro do jogo) e os sistemas do **RetroArch** com ROMs nas pastas do RetroFlow (`ux0:data/RetroFlow/ROMS/<sistema>`). L/R troca de sistema, ✕ abre o jogo. PSP/PS1 abrem direto pelo lançador de Adrenaline do RetroFlow (RETROLNCR); sem ele, o Adrenaline abre e você escolhe o jogo lá. △ → **Baixar capas**: só as que faltam, da mesma fonte do RetroFlow ([hexflow-covers](https://github.com/jimbob4000/hexflow-covers)). Vita, PSP e PS1 pelo ID do jogo; ROMs pelo nome do arquivo, que precisa ser o nome oficial (ex.: `Super Mario World (USA).sfc`). |
-| **Loja** | Homebrews de Vita e PSP do [VitaHomebrewDB](https://github.com/DrDecki/VitaHomebrewDB) (sucessor do VitaDB), por popularidade, com abas (Populares, Jogos, Ports, Utilitários, Emuladores, PSP) e busca. ✕ baixa do GitHub do autor e instala: VPKs pelo instalador do EXP VITA; homebrews de PSP em `ux0:pspemu/PSP/GAME`. Só homebrews: nada de jogos comerciais. |
+| **Jogos** | Launcher com abas (L/R): **Recentes · Favoritos · suas coleções · PS Vita · PSP · PS1 · Ports · Retrô · Homebrew**. PS Vita e homebrews instalados; **PSP e PS1** do Adrenaline (ISO/CSO/ZSO/DAX em `ux0:pspemu/ISO`, EBOOT.PBP em `ux0:pspemu/PSP/GAME`, também no `uma0:`); **Ports** são os homebrews que os catálogos chamam de port; **Retrô** são os sistemas do RetroArch com ROMs nas pastas do RetroFlow (`ux0:data/RetroFlow/ROMS/<sistema>`), □ escolhe o sistema. ✕ abre o jogo; PSP/PS1 abrem direto pelo lançador do RetroFlow (RETROLNCR) ou, sem ele, pelo Adrenaline. START → **Baixar capas** (as que faltam, do [hexflow-covers](https://github.com/jimbob4000/hexflow-covers)) e **Nova coleção**. |
+| **Detalhes do jogo** (△) | **Sobre**: jogar, mostrar em Arquivos, baixar a capa e, para ports e homebrews, **o que ele precisa** conferido no seu Vita (plugins ativos no config do taiHEN, `libshacccg.suprx`, pastas de dados). **Desempenho**: resolução, FPS e MSAA do [VitaGrafix](https://github.com/Electry/VitaGrafix) (para jogos da lista dele) e clock de CPU/GPU/BUS/XBAR do [PSVshell](https://github.com/Electry/PSVshell), por jogo — o EXP VITA só edita os ajustes deles; os plugins você instala. **Saves**: cópias dos saves (Vita e PSP) em `ux0:data/EXPVITA/saves` e restauração; atalho para o [Apollo Save Tool](https://github.com/bucanero/apollo-vita). **Coleções**: Favoritos e coleções suas. |
+| **Loja** | Homebrews e ports de Vita e PSP de três catálogos juntos, sem repetidos: [VitaHomebrewDB](https://github.com/DrDecki/VitaHomebrewDB), [NeoVitaDB](https://github.com/robin994/NeoVitaDB-Catalog) e [PS Vita Alive Store](https://github.com/VegettoSan/PSVitaAlive). Abas (Todos, Jogos, Ports, Utilitários, Emuladores, PSP), busca (△) e ordem (□: mais baixados, mais novos, A–Z, menores). Cada app mostra de que catálogo veio e **do que precisa**. ✕ baixa (a versão mais nova; o GitHub do autor antes do espelho no archive.org) e instala: VPKs pelo instalador do EXP VITA; homebrews de PSP em `ux0:pspemu/PSP/GAME`. Só homebrews: nada de jogos comerciais (PKGj e PKGi ficam de fora). |
 | **Descompactar** | Em Arquivos, △ num ZIP/7z/RAR: **Extrair aqui** ou **Extrair jogos de PSP (ISO/CSO)**, que tira só as imagens de jogo direto para `ux0:pspemu/ISO` e oferece apagar o compactado. Aceita arquivos em partes (`.part1.rar`, `.r00`, `.7z.001`). Dica: ISOs convertidos para **CSO** no PC ficam menores, chegam mais rápido e o Adrenaline abre sem descompactar. |
 | **Arquivos** | Navega por todas as partições (ux0, ur0, uma0, imc0…). Copiar, recortar, colar, renomear, apagar, nova pasta, marcar vários (□), propriedades, extrair ZIP/7z/RAR e instalar VPK. Partições do sistema (vs0, os0…) ficam só leitura. |
 | **Receber** | Mostra o endereço (só o IP, quando o Vita aceita a porta 80) e um QR code. No navegador do PC ou celular: arraste arquivos para a página, navegue no cartão, baixe, mova, apague, edite texto, e mande instalar VPKs. |
@@ -51,12 +54,12 @@ Interface no estilo PS4/PS5, em português ou inglês conforme o idioma do Vita.
 
 | Botão | Ação |
 |---|---|
-| ✕ | Abrir / confirmar |
+| ✕ | Abrir / confirmar / jogar |
 | ○ | Voltar |
-| △ | Opções |
-| □ | Marcar (Arquivos) · Adicionar link (Downloads) |
-| L / R | Página acima/abaixo · trocar aba |
-| START | Fechar (na tela inicial) |
+| △ | Opções · Detalhes do jogo (Jogos) · Buscar (Loja) |
+| □ | Marcar (Arquivos) · Adicionar link (Downloads) · Sistema (Retrô) · Ordem (Loja) · Jogar (detalhes) |
+| L / R | Trocar área ou aba · página acima/abaixo |
+| START | Fechar (na tela inicial) · Opções (Jogos) |
 
 Em consoles japoneses, ✕ e ○ seguem a configuração do sistema.
 
