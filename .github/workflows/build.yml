@@ -73,7 +73,3 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: EXPVITA.vpk
-          # A tag with a dash (v0.6.0-teste1) is a test build: a pre-release,
-          # which the updater (releases/latest) never offers.
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          make_latest: ${{ !contains(github.ref_name, '-') }}
