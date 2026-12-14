@@ -638,6 +638,7 @@ struct App::State {
     bool storeLoading = false, storeLoaded = false, storeReady = false, storeFromCache = false;
     bool storeOnline = false;  // read from the network this session (else from the cards)
     bool storeNetwork = false; // what the running load does
+    bool storeWantNetwork = false; // the Store opened while the cards were still being read
     int storeSort = 0;         // 0 popular, 1 newest, 2 A-Z, 3 smallest
     std::string storeError, storeErrorResult;
     pthread_t storeThread{};
@@ -886,7 +887,10 @@ struct App::State {
         } else if (next == Screen::Downloads) {
             downloadFocus = 0;
         } else if (next == Screen::Store) {
-            if (!storeOnline && !storeLoading) loadStore(true);
+            if (!storeOnline) {
+                if (storeLoading) storeWantNetwork = true; // right after the card's copies are read
+                else loadStore(true);
+            }
         } else if (next == Screen::Games) {
             if (!libraryScanned) {
                 scanLibrary();
@@ -4812,6 +4816,10 @@ struct App::State {
         }
         gameViewDirty = true;
         if (screen == Screen::GameInfo) loadDetail();
+        if (storeWantNetwork) {
+            storeWantNetwork = false;
+            loadStore(true);
+        }
     }
 
     const std::vector<catalog::Entry> &storeList() const { return storeTab == 5 ? storePsp : storeVita; }
@@ -5082,8 +5090,13 @@ struct App::State {
         drawGlyph(Button::R, tx + 6, 66);
 
         const int count = static_cast<int>(storeView.size());
-        if (!storeLoaded) {
-            g.text(L("Reading the catalog…", "Lendo o catálogo…"), 44, ListTop + 20, Body, pal::Muted);
+        if (!storeLoaded || (count == 0 && (storeLoading || storeWantNetwork))) {
+            g.icon("download", 44, ListTop + 20, 40, pal::Accent);
+            g.paragraph(L("Downloading the catalogs (about 9 MB: up to a minute the first time; after that "
+                          "they are kept on the memory card)…",
+                          "Baixando os catálogos (uns 9 MB: até um minuto na primeira vez; depois ficam "
+                          "guardados no cartão)…"),
+                        100, ListTop + 24, Body, pal::Muted, 460, 4);
         } else if (count == 0) {
             g.icon("shopping-bag", 44, ListTop + 20, 40, pal::Faint);
             g.paragraph(!storeError.empty() && storeVita.empty()
