@@ -87,6 +87,9 @@ public:
 
     void qr(const std::string &textToEncode, float x, float y, float size);
 
+    // GPU draw calls in the last whole frame (each is costly on the Vita).
+    unsigned drawCalls() const { return lastDraws_; }
+
     // Draws every letter the app uses into the font's atlas now, at start.
     // A letter first drawn mid-screen means a texture update while the GPU
     // is busy, which makes the Vita wait: that is a stutter.
@@ -137,6 +140,13 @@ private:
     static void *loaderLoop(void *self);
     void takeLoaded();
     SDL_Texture *makeDisc(int size);
+    // Shapes made of textured quads, sent to the GPU in one call.
+    void addQuad(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1,
+                 SDL_Color color);
+    void addRound(float x, float y, float w, float h, float radius, Color color);
+    void flushShapes(SDL_Texture *texture);
+    std::vector<SDL_Vertex> shapeVertices_;
+    std::vector<int> shapeIndices_;
     SDL_Texture *ring(int radius, int thickness);
     SDL_Texture *makeBackground();
 
@@ -176,6 +186,7 @@ private:
     std::unordered_map<std::string, std::vector<std::string>> wraps_;
     int measure(const std::string &value, Font font);
     unsigned frame_ = 0;
+    unsigned draws_ = 0, lastDraws_ = 0;
 
     std::string qrText_;
     std::vector<bool> qrModules_;

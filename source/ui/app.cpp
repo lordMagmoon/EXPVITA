@@ -3777,9 +3777,9 @@ struct App::State {
         drawOverlays();
         if (showPerf) {
             char text[96];
-            std::snprintf(text, sizeof(text), "%.0f fps  %.1f ms  %s",
+            std::snprintf(text, sizeof(text), "%.0f fps  %.1f ms  %u draws  %s",
                           frameAverage > 0 ? 1.0 / frameAverage : 0.0,
-                          frameAverage * 1000.0, g.rendererName().c_str());
+                          frameAverage * 1000.0, g.drawCalls(), g.rendererName().c_str());
             const int w = g.textWidth(text, SmallStrong) + 24;
             g.round(Gfx::Width / 2 - w / 2, 8, w, 28, 14, rgb(0, 0, 0, 200));
             g.text(text, Gfx::Width / 2, 13, SmallStrong, pal::Warn, Align::Center);

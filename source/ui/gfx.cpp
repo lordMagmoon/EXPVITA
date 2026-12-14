@@ -113,6 +113,8 @@ void Gfx::shutdown()
 void Gfx::endFrame()
 {
     ++frame_;
+    lastDraws_ = draws_;
+    draws_ = 0;
     takeLoaded();
     // Keep the covers of the last few screens; let the rest go.
     if (thumbs_.size() > 160) {
@@ -209,7 +211,7 @@ void Gfx::clear()
 void Gfx::background()
 {
     if (wallpaper_ != nullptr) {
-        SDL_RenderCopy(renderer_, wallpaper_, nullptr, nullptr);
+        (++draws_, SDL_RenderCopy)(renderer_, wallpaper_, nullptr, nullptr);
         // A veil, darker at the top and bottom where the bars are, so text
         // stays easy to read on any picture.
         rect(0, 0, Width, Height, rgb(4, 10, 24, 120));
@@ -221,7 +223,7 @@ void Gfx::background()
         return;
     }
     if (background_ != nullptr) {
-        SDL_RenderCopy(renderer_, background_, nullptr, nullptr);
+        (++draws_, SDL_RenderCopy)(renderer_, background_, nullptr, nullptr);
     } else {
         clear();
     }
@@ -235,7 +237,7 @@ void Gfx::rect(float x, float y, float w, float h, Color color)
     SDL_SetRenderDrawColor(renderer_, color.r, color.g, color.b, color.a);
     const float x2 = std::round(x + w), y2 = std::round(y + h);
     SDL_FRect box{std::round(x), std::round(y), x2 - std::round(x), y2 - std::round(y)};
-    SDL_RenderFillRectF(renderer_, &box);
+    (++draws_, SDL_RenderFillRectF)(renderer_, &box);
 }
 
 void Gfx::round(float x, float y, float w, float h, float radius, Color color)
@@ -255,22 +257,60 @@ void Gfx::round(float x, float y, float w, float h, float radius, Color color)
         rect(x, y, w, h, color);
         return;
     }
-    // Corners from the quarters of a disc; the rest from three rectangles
-    // that do not overlap, so see-through colours stay even.
-    setColor(disc_, color);
-    const int half = DiscSize / 2;
-    const SDL_Rect quarters[4] = {{0, 0, half, half}, {half, 0, half, half},
-                                  {0, half, half, half}, {half, half, half, half}};
-    const SDL_FRect corners[4] = {{x, y, radius, radius},
-                                  {x + w - radius, y, radius, radius},
-                                  {x, y + h - radius, radius, radius},
-                                  {x + w - radius, y + h - radius, radius, radius}};
-    for (int i = 0; i < 4; ++i) {
-        SDL_RenderCopyF(renderer_, disc_, &quarters[i], &corners[i]);
+    // One draw call for the whole shape: on the Vita each call costs far
+    // more than the triangles in it.
+    shapeVertices_.clear();
+    shapeIndices_.clear();
+    addRound(x, y, w, h, radius, color);
+    flushShapes(disc_);
+}
+
+void Gfx::addQuad(float x0, float y0, float x1, float y1, float u0, float v0, float u1,
+                  float v1, SDL_Color color)
+{
+    if (x1 <= x0 || y1 <= y0) {
+        return;
     }
-    rect(x + radius, y, w - 2 * radius, h, color);
-    rect(x, y + radius, radius, h - 2 * radius, color);
-    rect(x + w - radius, y + radius, radius, h - 2 * radius, color);
+    const int base = static_cast<int>(shapeVertices_.size());
+    shapeVertices_.push_back({{x0, y0}, color, {u0, v0}});
+    shapeVertices_.push_back({{x1, y0}, color, {u1, v0}});
+    shapeVertices_.push_back({{x1, y1}, color, {u1, v1}});
+    shapeVertices_.push_back({{x0, y1}, color, {u0, v1}});
+    for (int i : {0, 1, 2, 0, 2, 3}) {
+        shapeIndices_.push_back(base + i);
+    }
+}
+
+void Gfx::addRound(float x, float y, float w, float h, float radius, Color color)
+{
+    // Nine pieces of the disc texture: its quarters for the corners and its
+    // solid middle for the rest. The pieces do not overlap, so see-through
+    // colours stay even.
+    const SDL_Color c{color.r, color.g, color.b, color.a};
+    const float r = radius, m = 0.5f; // m: the solid middle of the disc
+    const float xs[4] = {x, x + r, x + w - r, x + w};
+    const float ys[4] = {y, y + r, y + h - r, y + h};
+    const float us[4] = {0.0f, m, m, 1.0f};
+    for (int row = 0; row < 3; ++row) {
+        for (int col = 0; col < 3; ++col) {
+            addQuad(xs[col], ys[row], xs[col + 1], ys[row + 1], us[col], us[row], us[col + 1],
+                    us[row + 1], c);
+        }
+    }
+}
+
+void Gfx::flushShapes(SDL_Texture *texture)
+{
+    if (shapeIndices_.empty()) {
+        return;
+    }
+    SDL_SetTextureColorMod(texture, 255, 255, 255);
+    SDL_SetTextureAlphaMod(texture, 255);
+    (++draws_, SDL_RenderGeometry)(renderer_, texture, shapeVertices_.data(),
+                                   static_cast<int>(shapeVertices_.size()), shapeIndices_.data(),
+                                   static_cast<int>(shapeIndices_.size()));
+    shapeVertices_.clear();
+    shapeIndices_.clear();
 }
 
 SDL_Texture *Gfx::ring(int radius, int thickness)
@@ -283,8 +323,10 @@ SDL_Texture *Gfx::ring(int radius, int thickness)
     // The top-left quarter of a ring, smoothed: each pixel is as opaque as
     // the share of it inside the band between radius - thickness and radius.
     const int size = std::max(1, radius);
+    // One more column, solid: the straight edges are drawn from it, so the
+    // whole outline is one draw call.
     SDL_Surface *surface =
-        SDL_CreateRGBSurfaceWithFormat(0, size, size, 32, SDL_PIXELFORMAT_RGBA32);
+        SDL_CreateRGBSurfaceWithFormat(0, size + 2, size, 32, SDL_PIXELFORMAT_RGBA32);
     SDL_Texture *texture = nullptr;
     if (surface != nullptr) {
         uint32_t *pixels = static_cast<uint32_t *>(surface->pixels);
@@ -302,6 +344,10 @@ SDL_Texture *Gfx::ring(int radius, int thickness)
                 }
                 pixels[py * (surface->pitch / 4) + px] = SDL_MapRGBA(
                     surface->format, 255, 255, 255, static_cast<uint8_t>(cover / 16 * 255));
+            }
+            for (int px = size; px < size + 2; ++px) {
+                pixels[py * (surface->pitch / 4) + px] =
+                    SDL_MapRGBA(surface->format, 255, 255, 255, 255);
             }
         }
         texture = SDL_CreateTextureFromSurface(renderer_, surface);
@@ -324,36 +370,52 @@ void Gfx::outline(float x, float y, float w, float h, float radius, float thickn
     h = y2 - y;
     const int r = static_cast<int>(std::round(std::min(radius, std::min(w, h) / 2)));
     const int t = std::max(1, static_cast<int>(std::round(thickness)));
-    rect(x + r, y, w - 2 * r, t, color);
-    rect(x + r, y + h - t, w - 2 * r, t, color);
-    rect(x, y + r, t, h - 2 * r, color);
-    rect(x + w - t, y + r, t, h - 2 * r, color);
     SDL_Texture *corner = r > 0 ? ring(r, t) : nullptr;
     if (corner == nullptr) {
+        rect(x, y, w, t, color);
+        rect(x, y + h - t, w, t, color);
+        rect(x, y + t, t, h - 2 * t, color);
+        rect(x + w - t, y + t, t, h - 2 * t, color);
         return;
     }
-    setColor(corner, color);
-    const SDL_FRect boxes[4] = {{x, y, float(r), float(r)},
-                                {x + w - r, y, float(r), float(r)},
-                                {x, y + h - r, float(r), float(r)},
-                                {x + w - r, y + h - r, float(r), float(r)}};
-    const SDL_RendererFlip flips[4] = {
-        SDL_FLIP_NONE, SDL_FLIP_HORIZONTAL, SDL_FLIP_VERTICAL,
-        static_cast<SDL_RendererFlip>(SDL_FLIP_HORIZONTAL | SDL_FLIP_VERTICAL)};
-    for (int i = 0; i < 4; ++i) {
-        SDL_RenderCopyExF(renderer_, corner, nullptr, &boxes[i], 0, nullptr, flips[i]);
-    }
+    // Corners from the quarter ring (mirrored by swapping its texture
+    // coordinates), edges from its solid column: one draw call.
+    const SDL_Color c{color.r, color.g, color.b, color.a};
+    const float texW = float(r + 2);
+    const float a = 0.0f, b = float(r) / texW;          // the quarter ring
+    const float solid = (float(r) + 1.0f) / texW;       // middle of the solid column
+    shapeVertices_.clear();
+    shapeIndices_.clear();
+    addQuad(x, y, x + r, y + r, a, 0, b, 1, c);
+    addQuad(x + w - r, y, x + w, y + r, b, 0, a, 1, c);
+    addQuad(x, y + h - r, x + r, y + h, a, 1, b, 0, c);
+    addQuad(x + w - r, y + h - r, x + w, y + h, b, 1, a, 0, c);
+    addQuad(x + r, y, x + w - r, y + t, solid, 0.5f, solid, 0.5f, c);
+    addQuad(x + r, y + h - t, x + w - r, y + h, solid, 0.5f, solid, 0.5f, c);
+    addQuad(x, y + r, x + t, y + h - r, solid, 0.5f, solid, 0.5f, c);
+    addQuad(x + w - t, y + r, x + w, y + h - r, solid, 0.5f, solid, 0.5f, c);
+    flushShapes(corner);
 }
 
 void Gfx::glow(float x, float y, float w, float h, float radius, Color color,
                float spread)
 {
+    // Five widening layers, drawn together in one call.
     const int layers = 5;
+    shapeVertices_.clear();
+    shapeIndices_.clear();
     for (int i = layers; i >= 1; --i) {
         const float grow = spread * i / layers;
         const float strength = (1.0f - float(i) / (layers + 1));
-        round(x - grow, y - grow, w + 2 * grow, h + 2 * grow, radius + grow,
-              color.fade(strength * strength * 0.22f));
+        float lx = std::round(x - grow), ly = std::round(y - grow);
+        float lw = std::round(x + w + grow) - lx, lh = std::round(y + h + grow) - ly;
+        float lr = std::min(std::round(radius + grow), std::min(lw, lh) / 2);
+        if (lw > 0 && lh > 0) {
+            addRound(lx, ly, lw, lh, lr, color.fade(strength * strength * 0.22f));
+        }
+    }
+    if (disc_ != nullptr) {
+        flushShapes(disc_);
     }
 }
 
@@ -655,7 +717,7 @@ int Gfx::text(const std::string &value, float x, float y, Font style, Color colo
     }
     SDL_SetTextureColorMod(atlas->texture, 255, 255, 255);
     SDL_SetTextureAlphaMod(atlas->texture, 255);
-    SDL_RenderGeometry(renderer_, atlas->texture, vertices_.data(),
+    (++draws_, SDL_RenderGeometry)(renderer_, atlas->texture, vertices_.data(),
                        static_cast<int>(vertices_.size()), indices_.data(),
                        static_cast<int>(indices_.size()));
     return width;
@@ -703,7 +765,7 @@ void Gfx::icon(const std::string &name, float x, float y, float size, Color colo
     }
     setColor(found->texture, color);
     SDL_FRect box{x, y, size, size};
-    SDL_RenderCopyF(renderer_, found->texture, nullptr, &box);
+    (++draws_, SDL_RenderCopyF)(renderer_, found->texture, nullptr, &box);
 }
 
 void Gfx::image(const std::string &name, float x, float y, float w, float h,
@@ -715,7 +777,7 @@ void Gfx::image(const std::string &name, float x, float y, float w, float h,
     }
     setColor(found->texture, Color{255, 255, 255, alpha});
     SDL_FRect box{x, y, w > 0 ? w : float(found->w), h > 0 ? h : float(found->h)};
-    SDL_RenderCopyF(renderer_, found->texture, nullptr, &box);
+    (++draws_, SDL_RenderCopyF)(renderer_, found->texture, nullptr, &box);
 }
 
 SDL_Point Gfx::imageSize(const std::string &name)
@@ -770,7 +832,7 @@ void Gfx::qr(const std::string &textToEncode, float x, float y, float size)
     const float offset = std::floor((size - cell * qrSize_) / 2);
     const SDL_Rect box{static_cast<int>(x + offset), static_cast<int>(y + offset),
                        static_cast<int>(cell * qrSize_), static_cast<int>(cell * qrSize_)};
-    SDL_RenderCopy(renderer_, qrTexture_, nullptr, &box);
+    (++draws_, SDL_RenderCopy)(renderer_, qrTexture_, nullptr, &box);
 }
 
 void Gfx::warmUp(Font style, const std::string &letters)
@@ -894,7 +956,7 @@ void Gfx::drawPicture(SDL_Texture *texture, float x, float y, float w, float h, 
     SDL_SetTextureAlphaMod(texture, alpha);
     SDL_SetTextureColorMod(texture, 255, 255, 255);
     SDL_FRect box{std::round(x), std::round(y), std::round(w), std::round(h)};
-    SDL_RenderCopyF(renderer_, texture, nullptr, &box);
+    (++draws_, SDL_RenderCopyF)(renderer_, texture, nullptr, &box);
 }
 
 void Gfx::startLoader()

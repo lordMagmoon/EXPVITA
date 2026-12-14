@@ -273,15 +273,19 @@ int script(app::Service &service, const std::string &file, const std::string &sh
             const uint32_t button = buttonNamed(name);
             const Uint64 start = SDL_GetPerformanceCounter();
             Uint64 worst = 0, last = start;
+            unsigned draws = 0, mostDraws = 0;
             for (int i = 0; i < frames; ++i) {
                 step(button != 0 && i % 8 == 0 ? button : 0);
                 const Uint64 now = SDL_GetPerformanceCounter();
                 worst = std::max(worst, now - last);
                 last = now;
+                draws += gfx.drawCalls();
+                mostDraws = std::max(mostDraws, gfx.drawCalls());
             }
             const double freq = double(SDL_GetPerformanceFrequency());
-            std::printf("bench %-12s %6.2f ms/quadro (pior %6.1f ms)\n", name.c_str(),
-                        (last - start) * 1000.0 / freq / frames, worst * 1000.0 / freq);
+            std::printf("bench %-12s %6.2f ms/quadro (pior %6.1f ms)  %4u draws/quadro (pico %u)\n",
+                        name.c_str(), (last - start) * 1000.0 / freq / frames,
+                        worst * 1000.0 / freq, draws / std::max(1, frames), mostDraws);
         } else if (command == "shot") {
             std::string name;
             words >> name;

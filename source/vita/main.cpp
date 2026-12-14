@@ -9,6 +9,7 @@
 #include <SDL2/SDL.h>
 #include <curl/curl.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/power.h>
 
 #include <string>
 
@@ -20,6 +21,12 @@ int _newlib_heap_size_user = 96 * 1024 * 1024;
 
 int main()
 {
+    // The clocks VitaShell runs at. An app starts slower (333 MHz, with the
+    // GPU well below its top), and the menus would drop frames.
+    scePowerSetArmClockFrequency(444);
+    scePowerSetBusClockFrequency(222);
+    scePowerSetGpuClockFrequency(222);
+    scePowerSetGpuXbarClockFrequency(166);
     platform::init("");
     curl_global_init(CURL_GLOBAL_DEFAULT);
 
