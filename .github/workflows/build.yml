@@ -16,10 +16,18 @@ jobs:
       - uses: actions/checkout@v4
       - name: OpenSSL version in the SDK
         run: grep -h "define OPENSSL_VERSION_TEXT" "$VITASDK"/arm-vita-eabi/include/openssl/opensslv.h || true
+      # The shell plugin ships inside EXP VITA (assets/plugin/), so Settings
+      # can set it up; it is built first.
+      - name: Shell plugin
+        run: |
+          cmake -S plugin -B build-plugin -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-plugin
+          mkdir -p assets/plugin && cp build-plugin/expvita_ps.suprx assets/plugin/
       - name: Build
         run: |
           cmake -B build-vita -DCMAKE_BUILD_TYPE=Release
           cmake --build build-vita -j"$(nproc)"
+          cmake -E tar tf build-vita/EXPVITA.vpk | grep -q "assets/plugin/expvita_ps.suprx"
       - uses: actions/upload-artifact@v4
         with:
           name: EXPVITA-vpk

@@ -5,6 +5,7 @@
 
 #include "autoboot.hpp"
 #include "catalog.hpp"
+#include "shellplugin.hpp"
 #include "file_ops.hpp"
 #include "fs_util.hpp"
 #include "library.hpp"
@@ -283,6 +284,65 @@ int main(int argc, char **argv)
                   "busca por Title ID");
         }
         check(!catalog::parse("<html>fora do ar</html>", entries), "página de erro não passa por catálogo");
+    }
+
+    // Plugin do EXP VITA no config.txt do taiHEN: uma linha sob *main, nada
+    // sob *KERNEL, o resto do arquivo intacto, cópia do original guardada.
+    {
+        const std::string line = "ur0:tai/expvita_ps.suprx";
+        const std::string base = "# meu config\n*KERNEL\nur0:tai/henkaku.skprx\n*main\nur0:tai/henkaku.suprx\n*NPXS10015\nur0:tai/henkaku.suprx\n";
+        const std::string added = shellplugin::edited(base, true, line);
+        check(added == "# meu config\n*KERNEL\nur0:tai/henkaku.skprx\n*main\n" + line +
+                           "\nur0:tai/henkaku.suprx\n*NPXS10015\nur0:tai/henkaku.suprx\n",
+              "plugin: linha entra logo abaixo de *main, o resto fica igual");
+        check(shellplugin::listedIn(added) && !shellplugin::listedIn(base), "plugin: detectado só sob *main");
+        check(shellplugin::edited(added, true, line) == added, "plugin: não duplica a linha");
+        check(shellplugin::edited(added, false, line) == base, "plugin: remover devolve o arquivo original");
+        const std::string crlf = "*KERNEL\r\nur0:tai/a.skprx\r\n";
+        check(shellplugin::edited(crlf, true, line) == crlf + "*main\r\n" + line + "\r\n",
+              "plugin: sem *main, cria a seção no fim, mantendo o CRLF");
+        check(!shellplugin::listedIn("*main\n# ur0:tai/expvita_ps.suprx\n"), "plugin: linha comentada não conta");
+        check(!shellplugin::listedIn("*KERNEL\nur0:tai/expvita_ps.suprx\n"), "plugin: sob *KERNEL não conta");
+
+        const std::string ur0 = platform::systemRoot();
+        const shellplugin::Places places{ux0, ur0, root + "/bundled_expvita_ps.suprx"};
+        fs::removeFile(ux0 + "/tai/config.txt");
+        fs::writeFile(ur0 + "/tai/config.txt", base);
+        fs::writeFile(places.bundled, std::string(4096, 'P'));
+        std::string error;
+        check(shellplugin::install(places, error), "plugin: instala (" + error + ")");
+        std::string now, kept;
+        fs::readFile(ur0 + "/tai/config.txt", now);
+        fs::readFile(ur0 + "/tai/config.txt.before-expvita", kept);
+        check(now == added && kept == base, "plugin: config do ur0 editado e original guardado");
+        check(shellplugin::state(places).listed && shellplugin::state(places).current,
+              "plugin: estado instalado e atualizado");
+        check(!fs::fileExists(ur0 + "/tai/config.txt.expvita-new") &&
+                  !fs::fileExists(ur0 + "/tai/config.txt.expvita-old"),
+              "plugin: sem arquivos temporários sobrando");
+        check(shellplugin::remove(places, error), "plugin: remove");
+        fs::readFile(ur0 + "/tai/config.txt", now);
+        check(now == base, "plugin: depois de remover, o config volta a ser o original");
+
+        // O config do ux0 tem prioridade, como no taiHEN.
+        fs::makeDirectories(ux0 + "/tai");
+        fs::writeFile(ux0 + "/tai/config.txt", "*main\n");
+        check(shellplugin::state(places).config == ux0 + "/tai/config.txt", "plugin: usa o ux0:tai/config.txt quando existe");
+        fs::removeFile(ux0 + "/tai/config.txt");
+
+        // UTF-16 nunca é editado.
+        fs::writeFile(ur0 + "/tai/config.txt", std::string("\xff\xfe*\0m\0", 6));
+        check(!shellplugin::install(places, error) && error == "odd", "plugin: config em UTF-16 não é tocado");
+        fs::readFile(ur0 + "/tai/config.txt", now);
+        check(now == std::string("\xff\xfe*\0m\0", 6), "plugin: e continua igual");
+
+        // Troca interrompida (queda de energia): recover() devolve o config.
+        fs::removeFile(ur0 + "/tai/config.txt");
+        fs::writeFile(ur0 + "/tai/config.txt.expvita-old", base);
+        shellplugin::recover(places);
+        fs::readFile(ur0 + "/tai/config.txt", now);
+        check(now == base, "plugin: troca interrompida é desfeita ao abrir");
+        fs::removeFile(ur0 + "/tai/config.txt");
     }
 
     // Um eboot.bin de port grande: lido em pedaços, sem caber na memória, e

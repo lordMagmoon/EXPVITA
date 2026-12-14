@@ -3,6 +3,7 @@
 #include "archives.hpp"
 #include "autoboot.hpp"
 #include "catalog.hpp"
+#include "shellplugin.hpp"
 #include "http.hpp"
 #include "covers.hpp"
 #include "file_ops.hpp"
@@ -573,7 +574,7 @@ struct App::State {
 
     // Settings
     int settingsFocus = 0;
-    autoboot::Status bootStatus;
+    shellplugin::State pluginState;
 
     // Games: the library is read on a thread of its own.
     std::vector<library::System> systems;
@@ -607,6 +608,8 @@ struct App::State {
         for (const Font font : {Huge, Title, Heading, Body, BodyStrong, Small, SmallStrong, Tiny}) {
             g.warmUp(font, letters);
         }
+        // A config swap a power cut interrupted is finished or undone.
+        shellplugin::recover(pluginPlaces());
         // The memory cards the Files tile shows, read once now.
         parts = platform::partitions();
         if (!settings.wallpaper.empty()) {
@@ -789,7 +792,15 @@ struct App::State {
                 scanLibrary();
             }
         } else if (next == Screen::Settings) {
-            bootStatus = autoboot::status(platform::mainRoot(), platform::systemRoot());
+            pluginState = shellplugin::state(pluginPlaces());
+            // A newer EXP VITA carries a newer plugin: the file is refreshed
+            // (the config already has its line, so it is not touched).
+            if (pluginState.listed && pluginState.file && pluginState.bundled &&
+                !pluginState.current) {
+                std::string error;
+                shellplugin::install(pluginPlaces(), error);
+                pluginState = shellplugin::state(pluginPlaces());
+            }
         }
     }
 
@@ -2502,39 +2513,103 @@ struct App::State {
         say(L("Wallpaper set.", "Papel de parede definido."));
     }
 
-    void toggleAutoboot()
+    static shellplugin::Places pluginPlaces()
+    {
+        return {platform::mainRoot(), platform::systemRoot(),
+                platform::asset(std::string("plugin/") + shellplugin::FileName)};
+    }
+
+    // The old way (0.3.x) was the AutoBoot plugin's boot.cfg; with our own
+    // plugin, that would open EXP VITA twice, so it is put back as it was.
+    void retireAutoboot()
     {
         const std::string ux0 = platform::mainRoot();
-        const std::string previous = platform::dataFolder() + "/autoboot_previous.txt";
-        bootStatus = autoboot::status(ux0, platform::systemRoot());
-        if (!bootStatus.pluginInstalled) {
-            tell(L("AutoBoot is needed", "É preciso o AutoBoot"),
-                 L("Install the AutoBoot plugin once: open AutoPlugin 2, go to Extras and "
-                   "choose AutoBoot, then restart the Vita. After that, turn this on here.",
-                   "Instale o plugin AutoBoot uma vez: abra o AutoPlugin 2, vá em Extras e "
-                   "escolha AutoBoot, depois reinicie o Vita. Feito isso, ligue aqui."),
+        if (autoboot::status(ux0, platform::systemRoot()).bootsTitleId == "EXPV00001") {
+            std::string error;
+            autoboot::disable(ux0, platform::dataFolder() + "/autoboot_previous.txt", error);
+        }
+    }
+
+    std::string pluginError(const std::string &code)
+    {
+        if (code == "noconfig")
+            return L("This Vita has no tai/config.txt, so plugins are not set up here.",
+                     "Este Vita não tem tai/config.txt, então plugins não estão configurados aqui.");
+        if (code == "odd")
+            return L("The config file is not plain text (UTF-16 or stray bytes), so EXP VITA left it "
+                     "alone. Nothing was changed.",
+                     "O config.txt não é texto comum (UTF-16 ou bytes estranhos), então o EXP VITA não "
+                     "mexeu nele. Nada foi alterado.");
+        if (code == "bundled")
+            return L("This EXP VITA package has no plugin inside.",
+                     "Este pacote do EXP VITA não tem o plugin dentro.");
+        if (code.rfind("stranded:", 0) == 0)
+            return L("The config could not be put back. It is safe as ", "Não deu para devolver o config. Ele está a salvo como ") +
+                   code.substr(9) +
+                   L(": rename it to config.txt in VitaShell before restarting.",
+                     ": renomeie para config.txt no VitaShell antes de reiniciar.");
+        return L("The config file could not be changed, so nothing was changed.",
+                 "Não deu para alterar o config.txt, então nada foi alterado.");
+    }
+
+    void togglePlugin()
+    {
+        pluginState = shellplugin::state(pluginPlaces());
+        if (pluginState.listed) {
+            ask(L("Stop opening EXP VITA at power-on?", "Parar de abrir o EXP VITA ao ligar?"),
+                L("The plugin line comes out of ", "A linha do plugin sai do ") + pluginState.config +
+                    L(". Games will end on LiveArea again. Restart the Vita afterwards.",
+                      ". Os jogos voltam a terminar na LiveArea. Reinicie o Vita depois."),
+                {L("Turn off", "Desligar"), L("Cancel", "Cancelar")},
+                [this](int choice) {
+                    if (choice != 0) return;
+                    std::string error;
+                    if (!shellplugin::remove(pluginPlaces(), error)) {
+                        tell(L("Open when the Vita starts", "Abrir ao ligar o Vita"), pluginError(error), false);
+                    } else {
+                        tell(L("Restart the Vita", "Reinicie o Vita"),
+                             L("Turned off. It takes effect when the Vita restarts.",
+                               "Desligado. Vale a partir da próxima vez que o Vita ligar."),
+                             true);
+                    }
+                    pluginState = shellplugin::state(pluginPlaces());
+                });
+            return;
+        }
+        if (pluginState.config.empty() || pluginState.odd || !pluginState.bundled) {
+            tell(L("Open when the Vita starts", "Abrir ao ligar o Vita"),
+                 pluginError(pluginState.config.empty() ? "noconfig" : pluginState.odd ? "odd" : "bundled"),
                  false);
             return;
         }
-        std::string error;
-        bool ok;
-        if (bootStatus.bootsTitleId == "EXPV00001") {
-            ok = autoboot::disable(ux0, previous, error);
-        } else {
-            fs::makeDirectories(platform::dataFolder());
-            ok = autoboot::enable(ux0, "EXPV00001", previous, error);
-        }
-        bootStatus = autoboot::status(ux0, platform::systemRoot());
-        if (!ok) {
-            tell(L("Open when the Vita starts", "Abrir ao ligar o Vita"),
-                 L("ux0:data/AutoBoot/boot.cfg could not be written.",
-                   "Não deu para gravar ux0:data/AutoBoot/boot.cfg."),
-                 false);
-        } else if (bootStatus.bootsTitleId == "EXPV00001") {
-            say(L("EXP VITA opens when the Vita starts.", "O EXP VITA abre ao ligar o Vita."));
-        } else {
-            say(L("Back to how it was before.", "Voltou ao que era antes."));
-        }
+        ask(L("Open EXP VITA when the Vita starts?", "Abrir o EXP VITA ao ligar o Vita?"),
+            L("EXP VITA puts its small plugin (expvita_ps.suprx) in ur0:tai and adds one line under "
+              "*main in ",
+              "O EXP VITA coloca o plugin dele (expvita_ps.suprx) em ur0:tai e acrescenta uma linha "
+              "sob *main em ") +
+                pluginState.config +
+                L(". The original is kept as config.txt.before-expvita.\n\nThen the Vita starts in EXP "
+                  "VITA, and a game started here comes back here when it ends.\n\nIf the Vita ever "
+                  "starts badly, hold L while turning it on: that skips every plugin.",
+                  ". O original fica guardado como config.txt.before-expvita.\n\nDepois disso o Vita "
+                  "liga no EXP VITA, e um jogo aberto daqui volta para cá quando termina.\n\nSe o Vita "
+                  "algum dia ligar com problema, segure L ao ligar: isso pula todos os plugins."),
+            {L("Turn on", "Ligar"), L("Cancel", "Cancelar")},
+            [this](int choice) {
+                if (choice != 0) return;
+                std::string error;
+                if (!shellplugin::install(pluginPlaces(), error)) {
+                    tell(L("Open when the Vita starts", "Abrir ao ligar o Vita"), pluginError(error), false);
+                } else {
+                    retireAutoboot();
+                    fs::removeFile(platform::dataFolder() + "/boot.off");
+                    tell(L("Restart the Vita", "Reinicie o Vita"),
+                         L("Done. Restart the Vita for the plugin to load.",
+                           "Pronto. Reinicie o Vita para o plugin carregar."),
+                         true);
+                }
+                pluginState = shellplugin::state(pluginPlaces());
+            });
     }
 
     // ------------------------------------------------------------ games
@@ -2622,7 +2697,12 @@ struct App::State {
             return;
         }
         std::string error;
+        // For the shell plugin: this game was started from EXP VITA, so its
+        // end brings EXP VITA back.
+        fs::makeDirectories(platform::dataFolder());
+        fs::writeFile(platform::dataFolder() + "/launch.flag", "1");
         if (!platform::launchUri(library::launchUri(system, game), error)) {
+            fs::removeFile(platform::dataFolder() + "/launch.flag");
             tell(game.title, L("It could not be opened. ", "Não deu para abrir. ") + error, false);
             return;
         }
@@ -3414,7 +3494,7 @@ struct App::State {
             }
             return;
         } else if (settingsFocus == 5) {
-            toggleAutoboot();
+            togglePlugin();
             return;
         }
         settings.save();
@@ -3449,11 +3529,9 @@ struct App::State {
              L("In Files, \u25b3 on a picture \u2192 Use as wallpaper.",
                "Em Arquivos, \u25b3 numa imagem \u2192 Usar como papel de parede.")},
             {L("Open when the Vita starts", "Abrir ao ligar o Vita"),
-             !bootStatus.pluginInstalled ? L("Needs AutoBoot", "Requer AutoBoot")
-             : bootStatus.bootsTitleId == "EXPV00001" ? L("On", "Ligado")
-                                                      : L("Off", "Desligado"),
-             L("Through the AutoBoot plugin, like a launcher.",
-               "Pelo plugin AutoBoot, como um launcher.")},
+             pluginState.listed ? L("On", "Ligado") : L("Off", "Desligado"),
+             L("And games started here come back here when they end.",
+               "E jogos abertos daqui voltam para cá quando terminam.")},
         };
         float y = 72;
         for (int i = 0; i < 6; ++i) {

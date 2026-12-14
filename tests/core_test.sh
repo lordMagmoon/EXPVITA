@@ -22,6 +22,6 @@ open(sys.argv[1], "wb").write(bytes(head) + seg)
 PY
 mkdir -p build
 ${CXX:-c++} -std=c++17 -O1 -g -Wall -Wextra -Isource/core -Isource/net -Isource/app -Isource/platform \
-  tests/core_test.cpp source/core/*.cpp source/app/vpk.cpp source/app/organize.cpp source/app/library.cpp source/app/autoboot.cpp source/app/catalog.cpp \
+  tests/core_test.cpp source/core/*.cpp source/app/vpk.cpp source/app/organize.cpp source/app/library.cpp source/app/autoboot.cpp source/app/catalog.cpp source/app/shellplugin.cpp \
   source/platform/platform_host.cpp -o build/core_test -larchive -lzstd -lz -lpthread
 ./build/core_test "$WORK/console" "$WORK/port.vpk" "$WORK/full.vpk" "$WORK/big_eboot.bin"

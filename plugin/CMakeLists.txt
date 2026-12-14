@@ -1,0 +1,12 @@
+cmake_minimum_required(VERSION 3.16)
+if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
+  set(CMAKE_TOOLCHAIN_FILE "$ENV{VITASDK}/share/vita.toolchain.cmake" CACHE PATH "toolchain file")
+endif()
+project(expvita_ps C)
+include("${VITASDK}/share/vita.cmake" REQUIRED)
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -O2 -nostdlib")
+add_executable(expvita_ps expvita_ps.c)
+target_link_libraries(expvita_ps SceAppMgr_stub SceIofilemgr_stub SceLibKernel_stub
+  SceKernelThreadMgr_stub taihen_stub)
+set_target_properties(expvita_ps PROPERTIES LINK_FLAGS "-nostdlib")
+vita_create_self(expvita_ps.suprx expvita_ps CONFIG ${CMAKE_SOURCE_DIR}/expvita_ps.yml UNSAFE)
