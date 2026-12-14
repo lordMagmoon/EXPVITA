@@ -8,12 +8,14 @@
 #include "requirements.hpp"
 #include "saves.hpp"
 #include "tweaks.hpp"
+#include "zip_writer.hpp"
 #include "shellplugin.hpp"
 #include "store.hpp"
 #include "update.hpp"
 #include "http.hpp"
 #include "covers.hpp"
 #include "file_ops.hpp"
+#include "file_types.hpp"
 #include "fs_util.hpp"
 #include "library.hpp"
 #include "sfo.hpp"
@@ -35,6 +37,7 @@
 #include <ctime>
 #include <deque>
 #include <exception>
+#include <fstream>
 #include <new>
 #include <unistd.h>
 #include <functional>
@@ -459,6 +462,7 @@ struct Menu {
     std::vector<MenuItem> items;
     int focus = 0;
     float slide = 0; // 0 hidden .. 1 shown
+    float scroll = 0; // a long menu scrolls to keep the focus in view
 };
 
 struct Toast {
@@ -467,7 +471,7 @@ struct Toast {
     double until = 0;
 };
 
-enum class Screen { Home, Games, GameInfo, Store, Files, Downloads, Receive, Install, Organize, Settings, About };
+enum class Screen { Home, Games, GameInfo, Viewer, Store, Files, Downloads, Receive, Install, Organize, Settings, About };
 
 struct Tile {
     Screen screen;
@@ -508,6 +512,7 @@ constexpr int TileCount = sizeof(Tiles) / sizeof(Tiles[0]);
 
 const Tile &tileOf(Screen screen)
 {
+    if (screen == Screen::Viewer) screen = Screen::Files;
     for (const Tile &tile : Tiles) {
         if (tile.screen == screen) {
             return tile;
@@ -827,6 +832,7 @@ struct App::State {
     void openMenu(const std::string &title, std::vector<MenuItem> items)
     {
         menu.open = true;
+        menu.scroll = 0;
         menu.title = title;
         menu.items = std::move(items);
         menu.focus = 0;
@@ -1024,6 +1030,98 @@ struct App::State {
                                            : std::vector<std::string>{path};
     }
 
+    // ZIP of the chosen files and folders, in the folder shown.
+    void compressZip(const std::vector<std::string> &chosen)
+    {
+        const std::string first = fileops::name(chosen[0]);
+        const std::string suggested =
+            (chosen.size() == 1 ? (fileops::isFolder(chosen[0]) ? first : stemOf(first)) : baseName(cwd)) + ".zip";
+        const std::string folder = cwd;
+        type(L("Name of the ZIP", "Nome do ZIP"), suggested, platform::Keyboard::Text,
+             [this, chosen, folder](const std::string &text) {
+                 std::string name = text;
+                 while (!name.empty() && name.back() == ' ') name.pop_back();
+                 std::string why;
+                 if (name.empty() || !fileops::validName(name, why)) {
+                     say(L("That name cannot be used.", "Esse nome não serve."), false);
+                     return;
+                 }
+                 if (extOf(name) != "zip") name += ".zip";
+                 const std::string target = freeName(folder, name);
+                 run(L("Compressing", "Compactando"),
+                     [chosen, target](Job &job) {
+                         FileProgress observer(job);
+                         const auto result = archives::compress(chosen, target, observer);
+                         job.ok = result.status == fileops::Status::Ok;
+                         job.message = result.status == fileops::Status::Cancelled ? L("Stopped.", "Interrompido.")
+                                                                                     : result.message;
+                     },
+                     [this, target](Job &job) {
+                         if (job.ok) {
+                             reload(baseName(target));
+                             say(std::string(L("Made ", "Criado ")) + baseName(target) + " (" +
+                                 sizeText(static_cast<uint64_t>(std::max<int64_t>(0, fs::fileSize(target)))) + ")");
+                         } else {
+                             reload();
+                             tell(L("No ZIP made", "ZIP não criado"), job.message, false);
+                         }
+                     });
+             });
+    }
+
+    // Files and folders whose name has the text, in this folder and below.
+    void searchHere()
+    {
+        const std::string folder = cwd;
+        type(L("Search for", "Buscar por"), "", platform::Keyboard::Text, [this, folder](const std::string &text) {
+            const std::string needle = text::lower(text);
+            if (needle.empty()) return;
+            auto found = std::make_shared<std::vector<std::pair<std::string, bool>>>();
+            run(L("Searching", "Buscando"),
+                [folder, needle, found](Job &job) {
+                    std::vector<std::pair<std::string, int>> pending{{folder, 0}};
+                    size_t seen = 0;
+                    while (!pending.empty() && !job.cancel && found->size() < 300) {
+                        const auto here = pending.back();
+                        pending.pop_back();
+                        job.progress(seen, 0, here.first);
+                        bool ok = false;
+                        for (const fs::Entry &e : fs::listEntries(here.first, &ok, true, false)) {
+                            ++seen;
+                            const std::string path = here.first + "/" + e.name;
+                            if (text::lower(e.name).find(needle) != std::string::npos) {
+                                found->push_back({path, e.folder});
+                                if (found->size() >= 300) break;
+                            }
+                            if (e.folder && here.second < 16) pending.push_back({path, here.second + 1});
+                        }
+                    }
+                    job.ok = true;
+                },
+                [this, folder, text, found](Job &job) {
+                    if (found->empty()) {
+                        say(std::string(L("Nothing named “", "Nada com “")) + text + L("” here.", "” no nome aqui."),
+                            false);
+                        return;
+                    }
+                    std::vector<MenuItem> items;
+                    for (const auto &hitPath : *found) {
+                        const std::string path = hitPath.first;
+                        std::string label = path.substr(std::min(path.size(), folder.size() + 1));
+                        items.push_back({label, hitPath.second ? "folder" : "file", true, [this, path] {
+                                             cwd = parentOf(path);
+                                             reload(baseName(path));
+                                             fileScroll = fileFocus * RowHeight;
+                                         }});
+                    }
+                    std::string title = std::to_string(found->size()) + L(" found", " encontrado(s)");
+                    if (found->size() >= 300) title += L(" (first 300)", " (os 300 primeiros)");
+                    if (job.cancel) title += L(" (stopped)", " (interrompido)");
+                    openMenu(title, items);
+                });
+        });
+    }
+
     void openFocused()
     {
         if (fileCount() == 0) {
@@ -1041,9 +1139,12 @@ struct App::State {
             installVpk(path);
         } else if (isArchive(entry.name)) {
             extract(path);
+        } else if (isPicture(entry.name)) {
+            openViewer(path, ViewMode::Image);
+        } else if (isTextFile(entry.name)) {
+            openViewer(path, ViewMode::Text);
         } else {
-            say(L("Viewers for this file type come in the next version.",
-                  "Visualizadores para este tipo de arquivo vêm na próxima versão."));
+            openViewer(path, ViewMode::Hex);
         }
     }
 
@@ -1408,6 +1509,15 @@ struct App::State {
                              [this, path] { extract(path); }});
             items.push_back({L("Extract PSP games (ISO/CSO)", "Extrair jogos de PSP (ISO/CSO)"),
                              "gamepad-2", true, [this, path] { extractPspGames(path); }});
+        }
+        items.push_back({L("Compress to ZIP", "Compactar em ZIP"), "file-archive", !chosen.empty() && !system,
+                         [this, chosen] { compressZip(chosen); }});
+        items.push_back({L("Search here", "Buscar aqui"), "search", !atRoot, [this] { searchHere(); }});
+        if (hasItem && !folder) {
+            items.push_back({L("View as text", "Ver como texto"), "file-text", true,
+                             [this, path] { openViewer(path, ViewMode::Text); }});
+            items.push_back({L("View in hexadecimal", "Ver em hexadecimal"), "file-code", true,
+                             [this, path] { openViewer(path, ViewMode::Hex); }});
         }
         items.push_back({L("Copy", "Copiar"), "copy", !chosen.empty(), [this, chosen] {
                              clipboard = chosen;
@@ -1986,6 +2096,280 @@ struct App::State {
                        sizeText(part.totalBytes),
                    x, y + 44, Tiny, pal::Faint);
         }
+    }
+
+    // ------------------------------------------------------------ viewers
+    //
+    // From Files: pictures (zoom, turn, the folder's other pictures on L/R),
+    // text, and any file in hexadecimal (read a page at a time, so even a
+    // 4 GB file opens at once).
+
+    enum class ViewMode { Image, Text, Hex };
+
+    struct Viewer {
+        ViewMode mode = ViewMode::Image;
+        std::string path;
+        Screen from = Screen::Files;
+        // Image
+        std::vector<std::string> pictures; // the folder's pictures, for L/R
+        int index = 0;
+        int zoom = 0; // 0 fit, 1 x2, 2 x4
+        int turn = 0; // quarter turns
+        float panX = 0, panY = 0;
+        // Text
+        std::vector<std::string> lines;
+        int top = 0;
+        bool cut = false; // the file was longer than what was read
+        // Hex
+        uint64_t size = 0;
+        uint64_t row = 0; // first row shown (16 bytes each)
+        std::string window; // bytes from windowStart
+        uint64_t windowStart = UINT64_MAX;
+    };
+    Viewer viewer;
+
+    static constexpr size_t TextLimit = 1u << 20; // 1 MB of text is shown
+    static constexpr int HexRows = 20;
+    static constexpr float TextLineHeight = 24;
+
+    static bool isTextFile(const std::string &name)
+    {
+        return filetype::fromName(name) == filetype::Kind::Text;
+    }
+
+    void openViewer(const std::string path, ViewMode mode) // a copy: path may be viewer.path
+    {
+        const Screen from = screen == Screen::Viewer ? viewer.from : screen;
+        viewer = Viewer();
+        viewer.mode = mode;
+        viewer.path = path;
+        viewer.from = from;
+        if (mode == ViewMode::Image) {
+            const std::string folder = parentOf(path);
+            for (const fs::Entry &e : entries) {
+                if (!e.folder && isPicture(e.name)) viewer.pictures.push_back(join(folder, e.name));
+            }
+            for (size_t i = 0; i < viewer.pictures.size(); ++i) {
+                if (viewer.pictures[i] == path) viewer.index = static_cast<int>(i);
+            }
+            if (viewer.pictures.empty()) viewer.pictures.push_back(path);
+        } else if (mode == ViewMode::Text) {
+            std::string data;
+            FILE *file = std::fopen(path.c_str(), "rb");
+            if (file != nullptr) {
+                data.resize(TextLimit + 1);
+                data.resize(std::fread(&data[0], 1, data.size(), file));
+                std::fclose(file);
+            }
+            viewer.cut = data.size() > TextLimit;
+            if (viewer.cut) data.resize(TextLimit);
+            // A byte-order mark, and Windows line ends.
+            if (data.compare(0, 3, "\xEF\xBB\xBF") == 0) data.erase(0, 3);
+            std::string line;
+            const int width = Gfx::Width - 80;
+            auto flush = [this, &line, width]() {
+                for (char &c : line) {
+                    if (c == '\t') c = ' ';
+                    else if (static_cast<unsigned char>(c) < 32) c = '?';
+                }
+                if (line.empty()) {
+                    viewer.lines.push_back("");
+                } else if (line.size() < 60) {
+                    viewer.lines.push_back(line);
+                } else {
+                    for (const std::string &part : g.wrap(line, Small, width)) viewer.lines.push_back(part);
+                }
+                line.clear();
+            };
+            for (char c : data) {
+                if (c == '\r') continue;
+                if (c == '\n') {
+                    flush();
+                    if (viewer.lines.size() > 60000) break;
+                } else {
+                    line += c;
+                }
+            }
+            if (!line.empty()) flush();
+        } else {
+            viewer.size = static_cast<uint64_t>(std::max<int64_t>(0, fs::fileSize(path)));
+        }
+        screen = Screen::Viewer;
+    }
+
+    // The bytes of the rows on screen, read when they are not in memory.
+    void hexRead()
+    {
+        const uint64_t start = viewer.row * 16;
+        const uint64_t end = std::min(viewer.size, start + HexRows * 16);
+        if (viewer.windowStart != UINT64_MAX && start >= viewer.windowStart &&
+            end <= viewer.windowStart + viewer.window.size()) {
+            return;
+        }
+        // A 16 KB window around the rows shown (64-bit offsets: files past 2 GB).
+        const uint64_t from = start >= 8192 ? (start - 8192) & ~uint64_t(15) : 0;
+        viewer.windowStart = from;
+        viewer.window.clear();
+        std::ifstream file(viewer.path, std::ios::binary);
+        if (!file) return;
+        file.seekg(static_cast<std::streamoff>(from));
+        viewer.window.resize(16384);
+        file.read(&viewer.window[0], static_cast<std::streamsize>(viewer.window.size()));
+        viewer.window.resize(static_cast<size_t>(std::max<std::streamsize>(0, file.gcount())));
+    }
+
+    void viewerInput()
+    {
+        if (pressed(backButton())) {
+            screen = viewer.from;
+            return;
+        }
+        Viewer &v = viewer;
+        if (v.mode == ViewMode::Image) {
+            const int count = static_cast<int>(v.pictures.size());
+            auto show = [&v](int index) {
+                v.index = index;
+                v.zoom = 0;
+                v.turn = 0;
+                v.panX = v.panY = 0;
+            };
+            if (count > 1 && pressed(Button::L)) show((v.index + count - 1) % count);
+            if (count > 1 && pressed(Button::R)) show((v.index + 1) % count);
+            if (pressed(confirmButton())) {
+                v.zoom = (v.zoom + 1) % 3;
+                if (v.zoom == 0) v.panX = v.panY = 0;
+            }
+            if (pressed(Button::Triangle)) v.turn = (v.turn + 1) % 4;
+            if (pressed(Button::Square)) {
+                const std::string path = v.pictures[v.index];
+                useWallpaper(path);
+            }
+            if (v.zoom > 0) {
+                const float step = 40;
+                if (input.held & Button::Left) v.panX += step * dt * 8;
+                if (input.held & Button::Right) v.panX -= step * dt * 8;
+                if (input.held & Button::Up) v.panY += step * dt * 8;
+                if (input.held & Button::Down) v.panY -= step * dt * 8;
+            } else {
+                if (count > 1 && repeated(Button::Left)) show((v.index + count - 1) % count);
+                if (count > 1 && repeated(Button::Right)) show((v.index + 1) % count);
+            }
+            return;
+        }
+        if (v.mode == ViewMode::Text) {
+            const int page = static_cast<int>((ListBottom - 70) / TextLineHeight);
+            const int last = std::max(0, static_cast<int>(v.lines.size()) - page);
+            if (repeated(Button::Down)) v.top = std::min(last, v.top + 1);
+            if (repeated(Button::Up)) v.top = std::max(0, v.top - 1);
+            if (repeated(Button::R) || repeated(Button::Right)) v.top = std::min(last, v.top + page);
+            if (repeated(Button::L) || repeated(Button::Left)) v.top = std::max(0, v.top - page);
+            if (pressed(Button::Triangle)) openViewer(v.path, ViewMode::Hex);
+            return;
+        }
+        const uint64_t rows = (v.size + 15) / 16;
+        const uint64_t last = rows > HexRows ? rows - HexRows : 0;
+        if (repeated(Button::Down)) v.row = std::min(last, v.row + 1);
+        if (repeated(Button::Up) && v.row > 0) v.row -= 1;
+        if (repeated(Button::R) || repeated(Button::Right)) v.row = std::min(last, v.row + HexRows);
+        if (repeated(Button::L) || repeated(Button::Left)) v.row = v.row > HexRows ? v.row - HexRows : 0;
+        if (pressed(Button::Square)) {
+            // Jump to an offset, typed in hexadecimal.
+            type(L("Go to offset (hex)", "Ir para a posição (hex)"), "", platform::Keyboard::Text,
+                 [this, last](const std::string &text) {
+                     const uint64_t at = std::strtoull(text.c_str(), nullptr, 16);
+                     viewer.row = std::min(last, at / 16);
+                 });
+        }
+    }
+
+    void drawViewer()
+    {
+        Viewer &v = viewer;
+        if (v.mode == ViewMode::Image) {
+            const std::string &path = v.pictures[v.index];
+            int w = 0, h = 0;
+            SDL_Texture *picture = g.picture(path, 1600, w, h);
+            g.round(0, 0, Gfx::Width, Gfx::Height, 0, rgb(0, 0, 0, 235));
+            if (picture != nullptr && w > 0 && h > 0) {
+                const bool sideways = v.turn % 2 == 1;
+                const float fw = sideways ? h : w, fh = sideways ? w : h;
+                float scale = std::min(Gfx::Width / fw, (Gfx::Height - 0.0f) / fh);
+                scale *= v.zoom == 0 ? 1.0f : v.zoom == 1 ? 2.0f : 4.0f;
+                // Panning stays inside the picture.
+                const float limitX = std::max(0.0f, (fw * scale - Gfx::Width) / 2);
+                const float limitY = std::max(0.0f, (fh * scale - Gfx::Height) / 2);
+                v.panX = std::max(-limitX, std::min(limitX, v.panX));
+                v.panY = std::max(-limitY, std::min(limitY, v.panY));
+                const float dw = w * scale, dh = h * scale;
+                SDL_FRect box{Gfx::Width / 2.0f - dw / 2 + v.panX, Gfx::Height / 2.0f - dh / 2 + v.panY, dw, dh};
+                SDL_SetTextureAlphaMod(picture, 255);
+                SDL_SetTextureColorMod(picture, 255, 255, 255);
+                SDL_RenderCopyExF(g.renderer(), picture, nullptr, &box, 90.0 * v.turn, nullptr, SDL_FLIP_NONE);
+            } else {
+                g.text(L("Opening…", "Abrindo…"), Gfx::Width / 2, Gfx::Height / 2 - 10, Body, pal::Muted,
+                       Align::Center);
+            }
+            // The name and the place in the folder, on a band at the top.
+            g.round(0, 0, Gfx::Width, 50, 0, rgb(0, 0, 0, 150));
+            g.text(baseName(path), 24, 14, BodyStrong, pal::Text, Align::Left, 700);
+            if (v.pictures.size() > 1) {
+                g.text(std::to_string(v.index + 1) + " / " + std::to_string(v.pictures.size()), Gfx::Width - 24, 15,
+                       Small, pal::Muted, Align::Right);
+            }
+            hit(0, 60, Gfx::Width / 3, Gfx::Height - 120, [this] { inject(Button::L); });
+            hit(Gfx::Width * 2 / 3, 60, Gfx::Width / 3, Gfx::Height - 120, [this] { inject(Button::R); });
+            hit(Gfx::Width / 3, 60, Gfx::Width / 3, Gfx::Height - 120, [this] { inject(confirmButton()); });
+            drawHints({{confirmButton(), L("Zoom", "Zoom")},
+                       {Button::Triangle, L("Turn", "Girar")},
+                       {Button::Square, L("Wallpaper", "Papel de parede")},
+                       {backButton(), L("Back", "Voltar")}});
+            return;
+        }
+        drawTopBar(baseName(v.path));
+        card(20, 62, Gfx::Width - 40, ListBottom - 54);
+        if (v.mode == ViewMode::Text) {
+            const int page = static_cast<int>((ListBottom - 70) / TextLineHeight);
+            float y = 74;
+            for (int i = v.top; i < std::min(static_cast<int>(v.lines.size()), v.top + page); ++i) {
+                g.text(v.lines[i], 40, y, Small, pal::Text, Align::Left, Gfx::Width - 80);
+                y += TextLineHeight;
+            }
+            if (v.lines.empty()) g.text(L("(empty)", "(vazio)"), 40, 74, Small, pal::Faint);
+            std::string where = std::string(L("Line ", "Linha ")) + std::to_string(v.top + 1) + " / " +
+                                std::to_string(v.lines.size());
+            if (v.cut) where += L("  ·  only the first 1 MB", "  ·  só o primeiro 1 MB");
+            g.text(where, 30, ListBottom + 14, Tiny, pal::Faint);
+            drawHints({{Button::L, L("Page", "Página")},
+                       {Button::Triangle, L("Hexadecimal", "Hexadecimal")},
+                       {backButton(), L("Back", "Voltar")}});
+            return;
+        }
+        hexRead();
+        static const char digits[] = "0123456789ABCDEF";
+        float y = 74;
+        for (int r = 0; r < HexRows; ++r) {
+            const uint64_t offset = (v.row + r) * 16;
+            if (offset >= v.size && !(v.size == 0 && r == 0)) break;
+            char text[16];
+            std::snprintf(text, sizeof text, "%08llX", static_cast<unsigned long long>(offset));
+            g.text(text, 34, y, SmallStrong, pal::Accent);
+            std::string ascii;
+            for (int c = 0; c < 16; ++c) {
+                const uint64_t at = offset + c;
+                if (at >= v.size || at < v.windowStart || at - v.windowStart >= v.window.size()) break;
+                const unsigned char b = static_cast<unsigned char>(v.window[at - v.windowStart]);
+                const char pair[3] = {digits[b >> 4], digits[b & 15], 0};
+                g.text(pair, 150 + c * 30 + (c >= 8 ? 10 : 0), y, Small, b ? pal::Text : pal::Faint);
+                ascii += b >= 32 && b < 127 ? static_cast<char>(b) : '.';
+            }
+            g.text(ascii, 650, y, Small, pal::Muted);
+            y += 21;
+        }
+        g.text(sizeText(v.size) + "  ·  " + std::to_string(v.size) + L(" bytes", " bytes"), 30, ListBottom + 14, Tiny,
+               pal::Faint);
+        drawHints({{Button::L, L("Page", "Página")},
+                   {Button::Square, L("Go to", "Ir para")},
+                   {backButton(), L("Back", "Voltar")}});
     }
 
     // ------------------------------------------------------------ home
@@ -5546,14 +5930,27 @@ struct App::State {
                 hit(x, 0, w, Gfx::Height, nullptr);
             }
             g.text(menu.title, x + 26, 26, Heading, pal::Text, Align::Left, int(w - 52));
-            float y = 76;
+            // Items from y 76 to the bottom; a long list scrolls with the focus.
+            const float listTop = 76, listBottom = Gfx::Height - 12, itemH = 48;
+            const float total = menu.items.size() * itemH;
+            const float wanted = std::max(0.0f, std::min(menu.focus * itemH - (listBottom - listTop) / 2 + itemH / 2,
+                                                         total - (listBottom - listTop)));
+            menu.scroll = approach(menu.scroll, wanted, dt);
+            SDL_Rect menuClip{static_cast<int>(x), static_cast<int>(listTop) - 4, static_cast<int>(w),
+                              static_cast<int>(listBottom - listTop) + 8};
+            SDL_RenderSetClipRect(g.renderer(), &menuClip);
+            float y = listTop - menu.scroll;
             for (int i = 0; i < static_cast<int>(menu.items.size()); ++i) {
+                if (y + itemH < listTop - 4 || y > listBottom) {
+                    y += itemH;
+                    continue;
+                }
                 const MenuItem &item = menu.items[i];
                 const Color color = item.enabled ? pal::Text : pal::Faint;
                 if (i == menu.focus && menu.open) {
                     focusBox(x + 14, y, w - 28, 44, 12);
                 }
-                if (menu.open && item.enabled) {
+                if (menu.open && item.enabled && y >= listTop - 4 && y + 44 <= listBottom + 4) {
                     hit(x + 14, y, w - 28, 44, [this, i] {
                         menu.focus = i;
                         inject(confirmButton());
@@ -5563,6 +5960,13 @@ struct App::State {
                 g.text(item.label, x + 64, y + 11, i == menu.focus ? BodyStrong : Body, color,
                        Align::Left, int(w - 90));
                 y += 48;
+            }
+            SDL_RenderSetClipRect(g.renderer(), nullptr);
+            if (total > listBottom - listTop) {
+                const float track = listBottom - listTop;
+                const float thumb = std::max(24.0f, track * track / total);
+                const float ty = listTop + (track - thumb) * menu.scroll / std::max(1.0f, total - track);
+                g.round(x + w - 8, ty, 4, thumb, 2, rgb(255, 255, 255, 110));
             }
         }
 
@@ -5701,6 +6105,7 @@ struct App::State {
             case Screen::Home: homeInput(); break;
             case Screen::Games: gamesInput(); break;
             case Screen::GameInfo: detailInput(); break;
+            case Screen::Viewer: viewerInput(); break;
             case Screen::Store: storeInput(); break;
             case Screen::Files: filesInput(); break;
             case Screen::Downloads: downloadsInput(); break;
@@ -5719,6 +6124,7 @@ struct App::State {
         case Screen::Home: drawHome(); break;
         case Screen::Games: drawGames(); break;
         case Screen::GameInfo: drawGameInfo(); break;
+        case Screen::Viewer: drawViewer(); break;
         case Screen::Store: drawStore(); break;
         case Screen::Files: drawFiles(); break;
         case Screen::Downloads: drawDownloads(); break;

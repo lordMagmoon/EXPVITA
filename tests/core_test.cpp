@@ -11,6 +11,7 @@
 #include "requirements.hpp"
 #include "saves.hpp"
 #include "tweaks.hpp"
+#include "zip_writer.hpp"
 #include "shellplugin.hpp"
 #include "psp.hpp"
 #include "store.hpp"
@@ -24,6 +25,7 @@
 #include "vpk.hpp"
 
 #include <cstdio>
+#include <set>
 #include <string>
 
 namespace {
@@ -681,6 +683,40 @@ int main(int argc, char **argv)
               "PSVshell: perfil de 40 bytes, CPU manual e o resto padrão");
         check(!psvshell::decode(std::string("PSVS0200") + bytes.substr(8), back),
               "PSVshell: perfil de outra versão não é mexido");
+    }
+
+    // Compactar em ZIP: uma pasta e um arquivo, lidos de volta pelo extrator.
+    {
+        const std::string root = std::string(argv[1]) + "/zip_test";
+        fs::makeDirectories(root + "/pasta/sub");
+        fs::writeFile(root + "/pasta/a.txt", "conteúdo A");
+        fs::writeFile(root + "/pasta/sub/b.bin", std::string(3u << 20, 'b'));
+        fs::writeFile(root + "/solto.txt", "solto");
+        struct Quiet : fileops::Observer {
+            bool cancelRequested() override { return false; }
+        } quiet;
+        const auto made = archives::compress({root + "/pasta", root + "/solto.txt"}, root + "/saida.zip", quiet);
+        archives::Listing listing;
+        std::string error;
+        const bool read = archives::read(root + "/saida.zip", archives::Scan::Full, listing, error);
+        std::set<std::string> names;
+        for (const auto &e : listing.entries) if (!e.directory) names.insert(e.path);
+        check(made.status == fileops::Status::Ok && read && names.count("pasta/a.txt") &&
+                  names.count("pasta/sub/b.bin") && names.count("solto.txt") &&
+                  !fs::fileExists(root + "/saida.zip.part"),
+              "ZIP: pasta e arquivo compactados e lidos de volta (" + error + ")");
+        const std::string out = root + "/extraido";
+        fs::makeDirectories(out);
+        struct Q2 : archives::Observer {
+            bool cancelRequested() override { return false; }
+            void onProgress(const archives::Progress &) override {}
+        } q2;
+        archives::Options options;
+        const auto back = archives::extract(root + "/saida.zip", listing, out + "/", options, q2);
+        std::string a, b;
+        fs::readFile(out + "/pasta/a.txt", a);
+        fs::readFile(out + "/pasta/sub/b.bin", b);
+        check(back.ok && a == "conteúdo A" && b.size() == (3u << 20), "ZIP: conteúdo igual depois de extrair");
     }
 
     // Atualização: a resposta do GitHub, comparação de versões e APP_VER.
