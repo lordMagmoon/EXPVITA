@@ -58,13 +58,18 @@ uint32_t buttonNamed(const std::string &name)
     return found == names.end() ? 0 : found->second;
 }
 
-app::Config configFor(unsigned short port)
+app::Config configFor(unsigned short port, bool screen)
 {
     app::Config config;
     config.root = platform::mainRoot();
     config.downloads = config.root + "/download/";
     config.stagingFolder = platform::dataFolder() + "/staging";
     config.historyFile = platform::dataFolder() + "/history.tsv";
+    // Only with a screen to answer on: --serve (the smoke test) has none.
+    if (screen) {
+        config.gate = std::make_shared<devices::Gate>(platform::dataFolder() + "/devices.txt");
+        config.gate->load();
+    }
     config.places = {{"Downloads", config.root + "/download"},
                      {"VPKs", config.root + "/vpk"},
                      {"data", config.root + "/data"},
@@ -324,7 +329,7 @@ int main(int argc, char **argv)
     platform::init(root);
     app::Service service;
     std::string error;
-    if (!service.start(configFor(port), error)) {
+    if (!service.start(configFor(port, mode != "serve"), error)) {
         std::fprintf(stderr, "não abriu a porta: %s\n", error.c_str());
         return 1;
     }

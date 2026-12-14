@@ -397,6 +397,7 @@ struct Settings {
     int sort = 0; // fs::SortOrder
     bool warnInstall = true;
     bool toldAdrenalinePick = false;
+    bool askDevices = true; // a new device on the web page asks on the Vita first
     std::string wallpaper; // a copy kept in the data folder, "" for none
 
     std::string file() const { return platform::dataFolder() + "/settings.ini"; }
@@ -421,6 +422,7 @@ struct Settings {
             if (key == "warn_install") warnInstall = value != "0";
             if (key == "told_adrenaline") toldAdrenalinePick = value == "1";
             if (key == "wallpaper") wallpaper = value;
+            if (key == "ask_devices") askDevices = value != "0";
         }
     }
     void save() const
@@ -430,6 +432,7 @@ struct Settings {
                                   (showHidden ? "1" : "0") + "\nsort=" +
                                   std::to_string(sort) + "\nwarn_install=" +
                                   (warnInstall ? "1" : "0") + "\nwallpaper=" + wallpaper + "\ntold_adrenaline=" + (toldAdrenalinePick ? "1" : "0") +
+                                  "\nask_devices=" + (askDevices ? "1" : "0") +
                                   "\n");
     }
     void applyLanguage() const
@@ -702,6 +705,7 @@ struct App::State {
             }
         }
         startInspector();
+        if (service.gate()) service.gate()->setEnabled(settings.askDevices);
         // The catalogs saved last time, for the Ports tab (no network now).
         loadStore(false);
     }
@@ -2096,6 +2100,29 @@ struct App::State {
                        sizeText(part.totalBytes),
                    x, y + 44, Tiny, pal::Faint);
         }
+    }
+
+    // ------------------------------------------------------------ devices
+
+    // A phone or computer opened the page and wants the files: the Vita asks.
+    void askAboutDevice()
+    {
+        const auto gate = service.gate();
+        if (!gate || dialog.open || job || typing) return;
+        devices::Request request;
+        if (!gate->nextRequest(request)) return;
+        const std::string name = request.name.empty() ? L("A device", "Um aparelho") : request.name;
+        ask(L("Allow this device?", "Liberar este aparelho?"),
+            name + " (" + request.address + L(") opened the web page and wants to see and change the files on the Vita.",
+                                               ") abriu a página web e quer ver e mudar os arquivos do Vita."),
+            {L("Allow", "Liberar"), L("Don't allow", "Não liberar")},
+            [this, gate, request](int choice) {
+                gate->answer(request.address, choice == 0, platform::randomHex(16));
+                say(choice == 0 ? L("Device allowed.", "Aparelho liberado.")
+                                : L("Device not allowed.", "Aparelho não liberado."),
+                    choice == 0);
+            },
+            "wifi");
     }
 
     // ------------------------------------------------------------ viewers
@@ -5472,7 +5499,7 @@ struct App::State {
 
     void settingsInput()
     {
-        const int count = 6;
+        const int count = 7;
         if (repeated(Button::Up) && settingsFocus > 0) --settingsFocus;
         if (repeated(Button::Down) && settingsFocus < count - 1) ++settingsFocus;
         if (pressed(backButton())) screen = Screen::Home;
@@ -5518,6 +5545,26 @@ struct App::State {
         } else if (settingsFocus == 5) {
             togglePlugin();
             return;
+        } else if (settingsFocus == 6) {
+            const auto gate = service.gate();
+            std::vector<MenuItem> items;
+            items.push_back({settings.askDevices ? L("Turn off (any device may use the files)",
+                                                     "Desligar (qualquer aparelho usa os arquivos)")
+                                                 : L("Turn on", "Ligar"),
+                             "wifi", true, [this, gate] {
+                                 settings.askDevices = !settings.askDevices;
+                                 settings.save();
+                                 if (gate) gate->setEnabled(settings.askDevices);
+                             }});
+            const size_t known = gate ? gate->allowedCount() : 0;
+            items.push_back({std::string(L("Forget the allowed devices", "Esquecer os aparelhos liberados")) + " (" +
+                                 std::to_string(known) + ")",
+                             "trash", known > 0, [this, gate] {
+                                 if (gate) gate->forgetAll();
+                                 say(L("They will ask again.", "Eles vão pedir de novo."));
+                             }});
+            openMenu(L("Devices on the web page", "Aparelhos na página web"), items);
+            return;
         }
         settings.save();
     }
@@ -5554,10 +5601,17 @@ struct App::State {
              pluginState.listed ? L("On", "Ligado") : L("Off", "Desligado"),
              L("And games started here come back here when they end.",
                "E jogos abertos daqui voltam para cá quando terminam.")},
+            {L("Ask before a new device uses the files", "Confirmar aparelhos novos na página web"),
+             settings.askDevices
+                 ? std::string(L("On", "Ligado")) + "  ·  " +
+                       std::to_string(service.gate() ? service.gate()->allowedCount() : 0) + L(" allowed", " liberado(s)")
+                 : std::string(L("Off", "Desligado")),
+             L("A phone or computer that opens the page asks here first.",
+               "Celular ou computador que abre a página pede aqui antes.")},
         };
-        float y = 72;
-        for (int i = 0; i < 6; ++i) {
-            const float h = 62;
+        float y = 68;
+        for (int i = 0; i < 7; ++i) {
+            const float h = 56;
             hit(28, y, 904, h, [this, i] {
                 settingsFocus = i;
                 inject(confirmButton());
@@ -5567,11 +5621,11 @@ struct App::State {
             } else {
                 g.round(28, y, 904, h, 16, pal::Card);
             }
-            g.text(rows[i].label, 52, y + 9, BodyStrong, pal::Text, Align::Left, 600);
-            g.text(rows[i].about, 52, y + 36, Small, pal::Muted, Align::Left, 600);
-            g.text(rows[i].value, 900, y + 19, BodyStrong, i == settingsFocus ? pal::Text : pal::Accent,
+            g.text(rows[i].label, 52, y + 6, BodyStrong, pal::Text, Align::Left, 600);
+            g.text(rows[i].about, 52, y + 31, Small, pal::Muted, Align::Left, 600);
+            g.text(rows[i].value, 900, y + 16, BodyStrong, i == settingsFocus ? pal::Text : pal::Accent,
                    Align::Right);
-            y += h + 8;
+            y += h + 6;
         }
         drawHints({{confirmButton(), L("Change", "Mudar")}, {backButton(), L("Back", "Voltar")}});
     }
@@ -6086,6 +6140,7 @@ struct App::State {
             lastPoll = now;
             ip = platform::ipAddress();
             clock = platform::clockText();
+            askAboutDevice();
             // VPKs the web page asked to install.
             for (const std::string &path : service.takeInstallRequests()) {
                 if (!job && !dialog.open) {

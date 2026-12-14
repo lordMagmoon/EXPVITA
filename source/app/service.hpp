@@ -5,6 +5,8 @@
 // and a short list of what happened for the screen to show. The same code
 // runs on the Vita (source/vita/main.cpp) and on a PC (host/main_host.cpp).
 
+#include "devices.hpp"
+#include <memory>
 #include "remote_server.hpp"
 
 #include <pthread.h>
@@ -32,6 +34,8 @@ struct Config {
     std::function<int64_t()> totalSpace; // bytes, -1 when unknown
     // Where the download history is kept between runs; "" keeps none.
     std::string historyFile;
+    // When set, a device asks on the Vita before it can use the files.
+    std::shared_ptr<devices::Gate> gate;
 };
 
 // One finished download, newest first in Service::history().
@@ -91,6 +95,8 @@ public:
 
     // The CA bundle downloads use, for other HTTPS requests.
     const std::string &caFile() const { return config_.caFile; }
+    // The device questions, when the Vita asks them (nullptr otherwise).
+    std::shared_ptr<devices::Gate> gate() const { return config_.gate; }
 
     // VPKs the web page asked to install; each is handed over once.
     std::vector<std::string> takeInstallRequests();

@@ -71,6 +71,8 @@ uint32_t buttons();
 bool touchPoint(int &x, int &y);
 // Keeps the console from going to sleep; call it every frame.
 void keepAwake();
+// bytes random bytes from the system, as hexadecimal text.
+std::string randomHex(int bytes);
 // The local time as "14:05".
 std::string clockText();
 // Seconds to add to a UTC time (from time()) to show it in local time.

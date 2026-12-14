@@ -12,6 +12,7 @@
 #include <psp2/io/devctl.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/rng.h>
 #include <psp2/net/net.h>
 #include <psp2/net/netctl.h>
 #include <psp2/promoterutil.h>
@@ -329,6 +330,23 @@ uint32_t buttons()
     if (pad.lx < 40) held |= Left;
     if (pad.lx > 215) held |= Right;
     return held;
+}
+
+std::string randomHex(int bytes)
+{
+    static const char hex[] = "0123456789abcdef";
+    std::string out;
+    unsigned char buffer[64];
+    while (bytes > 0) {
+        const int n = bytes > 64 ? 64 : bytes;
+        sceKernelGetRandomNumber(buffer, n);
+        for (int i = 0; i < n; ++i) {
+            out += hex[buffer[i] >> 4];
+            out += hex[buffer[i] & 15];
+        }
+        bytes -= n;
+    }
+    return out;
 }
 
 void keepAwake()

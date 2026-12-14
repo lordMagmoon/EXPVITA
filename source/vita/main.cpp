@@ -57,6 +57,8 @@ int main()
     config.caFile = "app0:/cacert.pem";
     config.stagingFolder = platform::dataFolder() + "/staging";
     config.historyFile = platform::dataFolder() + "/history.tsv";
+    config.gate = std::make_shared<devices::Gate>(platform::dataFolder() + "/devices.txt");
+    config.gate->load();
     config.places = {{"Downloads", "ux0:/download"},
                      {"VPKs", "ux0:/vpk"},
                      {"data", "ux0:/data"},

@@ -81,6 +81,14 @@ bool Service::start(const Config &config, std::string &error)
     sharing.stagingFolder = config_.stagingFolder;
     sharing.cancelled = [this] { return stopping_.load(); };
     sharing.status = [this] { return status(); };
+    if (config_.gate) {
+        std::shared_ptr<devices::Gate> gate = config_.gate;
+        sharing.access = [gate](const std::string &from, const std::string &device, const std::string &key, bool ask) {
+            return gate->access(from, device, key, ask);
+        };
+        sharing.keyFor = [gate](const std::string &from) { return gate->keyFor(from); };
+        sharing.refuseLinks = [gate](const std::string &from) { return gate->refuse(from); };
+    }
     sharing.progress = [this](const net::Transfer &transfer) {
         std::lock_guard<std::mutex> lock(mutex_);
         uint32_t id = 0;
@@ -478,6 +486,11 @@ net::ConsoleStatus Service::status() const
 {
     std::lock_guard<std::mutex> lock(mutex_);
     net::ConsoleStatus status;
+    if (config_.gate && config_.gate->pending()) {
+        status.state = "asking";
+        status.text = "Waiting for an answer on the Vita";
+        return status;
+    }
     if (!downloading_.empty()) {
         status.state = "downloading";
         status.text = "Downloading on the Vita";

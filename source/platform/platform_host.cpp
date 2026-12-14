@@ -244,6 +244,21 @@ bool launchUri(const std::string &uri, std::string &)
 
 std::string systemRoot() { return hostRoot + "/ur0"; }
 
+std::string randomHex(int bytes)
+{
+    static const char hex[] = "0123456789abcdef";
+    std::string out;
+    FILE *file = std::fopen("/dev/urandom", "rb");
+    for (int i = 0; i < bytes; ++i) {
+        int c = file != nullptr ? std::fgetc(file) : std::rand();
+        c &= 255;
+        out += hex[c >> 4];
+        out += hex[c & 15];
+    }
+    if (file != nullptr) std::fclose(file);
+    return out;
+}
+
 bool appInstalled(const std::string &titleId)
 {
     return fileops::isFolder(mainRoot() + "/app/" + titleId);

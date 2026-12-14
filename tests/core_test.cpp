@@ -11,6 +11,7 @@
 #include "requirements.hpp"
 #include "saves.hpp"
 #include "tweaks.hpp"
+#include "devices.hpp"
 #include "zip_writer.hpp"
 #include "shellplugin.hpp"
 #include "psp.hpp"
@@ -717,6 +718,44 @@ int main(int argc, char **argv)
         fs::readFile(out + "/pasta/a.txt", a);
         fs::readFile(out + "/pasta/sub/b.bin", b);
         check(back.ok && a == "conteúdo A" && b.size() == (3u << 20), "ZIP: conteúdo igual depois de extrair");
+    }
+
+    // Aparelhos na página web: pergunta, liberação por chave, recusa.
+    {
+        const std::string file = std::string(argv[1]) + "/devices.txt";
+        fs::removeFile(file);
+        devices::Gate gate(file);
+        gate.load();
+        check(gate.access("10.0.0.5", "Android", "", false) == net::Access::Unknown &&
+                  gate.access("10.0.0.5", "Android", "", true) == net::Access::Pending &&
+                  gate.access("10.0.0.5", "Android", "", true) == net::Access::Pending && gate.pending(),
+              "aparelhos: desconhecido pergunta uma vez e fica pendente");
+        devices::Request request;
+        check(gate.nextRequest(request) && request.address == "10.0.0.5" && request.name == "Android" &&
+                  !gate.nextRequest(request),
+              "aparelhos: uma pergunta para o Vita");
+        gate.answer("10.0.0.5", true, "0123456789abcdef0123");
+        check(gate.access("10.0.0.5", "", "", true) == net::Access::Allowed &&
+                  gate.keyFor("10.0.0.5") == "0123456789abcdef0123" && !gate.pending(),
+              "aparelhos: liberado recebe a chave");
+        devices::Gate later(file);
+        later.load();
+        check(later.access("10.0.0.9", "", "0123456789abcdef0123", true) == net::Access::Allowed &&
+                  later.allowedCount() == 1,
+              "aparelhos: a chave vale depois de reabrir, mesmo com outro endereço");
+        later.access("10.0.0.7", "iPhone", "", true);
+        later.nextRequest(request);
+        later.answer("10.0.0.7", false, "");
+        check(later.access("10.0.0.7", "", "", true) == net::Access::Denied && later.refuse("10.0.0.7") &&
+                  later.access("10.0.0.7", "", "chave-falsa-1234567", true) == net::Access::Denied,
+              "aparelhos: recusado não usa arquivos nem manda links");
+        later.setEnabled(false);
+        check(later.access("10.0.0.7", "", "", true) == net::Access::Allowed && !later.refuse("10.0.0.7"),
+              "aparelhos: desligado, todos usam como antes");
+        later.setEnabled(true);
+        later.forgetAll();
+        check(later.allowedCount() == 0 && later.access("10.0.0.9", "", "0123456789abcdef0123", true) == net::Access::Pending,
+              "aparelhos: esquecidos pedem de novo");
     }
 
     // Atualização: a resposta do GitHub, comparação de versões e APP_VER.
