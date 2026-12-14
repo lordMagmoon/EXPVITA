@@ -1549,6 +1549,20 @@ struct App::State {
         } else {
             vpkInfo[path] = info;
         }
+        if (info.titleId == "EXPV00001") {
+            // An app cannot replace itself while it runs (VitaShell has the
+            // same limit): the install would not take, and nothing would say so.
+            tell(L("Update EXP VITA from VitaShell", "Atualize o EXP VITA pelo VitaShell"),
+                 std::string(L("This is EXP VITA ", "Este é o EXP VITA ")) + info.version +
+                     L(" (this one is ", " (o aberto agora é o ") + std::string(EXPVITA_VERSION) +
+                     L("). An app cannot replace itself while it is open, so install this VPK "
+                       "from VitaShell: open the file there and choose Install. Your settings stay.",
+                       "). Um app não consegue se substituir enquanto está aberto, então instale "
+                       "este VPK pelo VitaShell: abra o arquivo lá e escolha Instalar. Seus "
+                       "ajustes continuam."),
+                 false);
+            return;
+        }
         std::string body = info.title + "\n" + info.titleId + "  ·  " +
                            L("version ", "versão ") + info.version + "  ·  " +
                            sizeText(info.unpackedSize);
