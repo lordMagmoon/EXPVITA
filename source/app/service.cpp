@@ -167,8 +167,25 @@ bool Service::start(const Config &config, std::string &error)
     return true;
 }
 
+bool Service::startFtp(const std::vector<net::FtpRoot> &roots, std::string &error)
+{
+    net::FtpConfig ftp;
+    ftp.port = 1337;
+    ftp.roots = [roots] { return roots; };
+    std::shared_ptr<devices::Gate> gate = config_.gate;
+    if (gate) {
+        ftp.allow = [gate](const std::string &from) {
+            return gate->access(from, "FTP", "", true) == net::Access::Allowed;
+        };
+    }
+    return ftp_.start(ftp, error);
+}
+
+void Service::stopFtp() { ftp_.stop(); }
+
 void Service::stop()
 {
+    ftp_.stop();
     if (!running_) {
         return;
     }

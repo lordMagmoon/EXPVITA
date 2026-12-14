@@ -11,6 +11,7 @@
 #include "requirements.hpp"
 #include "saves.hpp"
 #include "tweaks.hpp"
+#include "ftp_server.hpp"
 #include "devices.hpp"
 #include "zip_writer.hpp"
 #include "shellplugin.hpp"
@@ -756,6 +757,22 @@ int main(int argc, char **argv)
         later.forgetAll();
         check(later.allowedCount() == 0 && later.access("10.0.0.9", "", "0123456789abcdef0123", true) == net::Access::Pending,
               "aparelhos: esquecidos pedem de novo");
+    }
+
+    // FTP: caminhos no estilo do VitaShell.
+    {
+        using net::FtpServer;
+        check(FtpServer::join("/", "ux0:") == "/ux0:" && FtpServer::join("/ux0:/data", "../app/X") == "/ux0:/app/X" &&
+                  FtpServer::join("/ux0:", "ux0:/data") == "/ux0:/data" && FtpServer::join("/ux0:/a", "/") == "/" &&
+                  FtpServer::join("/ux0:/a", "") == "/ux0:/a" && FtpServer::join("/", "../..") == "/",
+              "FTP: caminhos juntados e limpos");
+        const std::vector<net::FtpRoot> roots{{"ux0:", "/pc/ux0", false}, {"vs0:", "vs0:", true}};
+        net::FtpRoot root;
+        check(FtpServer::resolve(roots, "/ux0:/data/x.txt", &root) == "/pc/ux0/data/x.txt" && !root.readOnly &&
+                  FtpServer::resolve(roots, "/vs0:/app", &root) == "vs0:/app" && root.readOnly &&
+                  FtpServer::resolve(roots, "/ux0:", nullptr) == "/pc/ux0" &&
+                  FtpServer::resolve(roots, "/zz0:/x", nullptr).empty() && FtpServer::resolve(roots, "/", nullptr).empty(),
+              "FTP: caminho no cartão certo, sistema só leitura");
     }
 
     // Atualização: a resposta do GitHub, comparação de versões e APP_VER.

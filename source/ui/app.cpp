@@ -3349,6 +3349,25 @@ struct App::State {
 
     // ------------------------------------------------------------ receive
 
+    void toggleFtp()
+    {
+        if (service.ftpOn()) {
+            service.stopFtp();
+            say(L("FTP off.", "FTP desligado."));
+            return;
+        }
+        std::vector<net::FtpRoot> roots;
+        for (const platform::Partition &part : platform::partitions()) {
+            roots.push_back({part.name, part.path, readOnlyPath(part.name)});
+        }
+        std::string error;
+        if (!service.startFtp(roots, error)) {
+            tell("FTP", std::string(L("It did not start: ", "Não ligou: ")) + error, false);
+            return;
+        }
+        say(L("FTP on, port 1337.", "FTP ligado, porta 1337."));
+    }
+
     void drawReceive()
     {
         drawTopBar(L("Receive", "Receber"));
@@ -3374,7 +3393,12 @@ struct App::State {
                           "links para o Vita baixar."),
                         258, 196, Body, pal::Muted, 640, 2);
             const std::string note = service.portNote();
-            if (!note.empty()) {
+            if (service.ftpOn()) {
+                g.icon("hard-drive", 258, 248, 18, pal::Good);
+                g.text("FTP: ftp://" + ip + ":" + std::to_string(service.ftpPort()) +
+                           L("  (FileZilla, WinSCP; no password)", "  (FileZilla, WinSCP; sem senha)"),
+                       284, 248, SmallStrong, pal::Good, Align::Left, 620);
+            } else if (!note.empty()) {
                 g.text(note, 258, 252, Tiny, pal::Warn, Align::Left, 650);
             }
         }
@@ -3407,7 +3431,8 @@ struct App::State {
             }
             y += 46;
         }
-        drawHints({{backButton(), L("Back", "Voltar")}});
+        drawHints({{Button::Square, service.ftpOn() ? L("Turn FTP off", "Desligar FTP") : L("Turn FTP on", "Ligar FTP")},
+                   {backButton(), L("Back", "Voltar")}});
     }
 
     // ------------------------------------------------------------ wallpaper and autoboot
@@ -6366,6 +6391,7 @@ struct App::State {
             case Screen::Downloads: downloadsInput(); break;
             case Screen::Receive:
                 if (pressed(backButton())) screen = Screen::Home;
+                if (pressed(Button::Square)) toggleFtp();
                 break;
             case Screen::Install: installInput(); break;
             case Screen::Organize: organizeInput(); break;

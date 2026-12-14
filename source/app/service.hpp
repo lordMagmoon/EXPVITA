@@ -6,6 +6,7 @@
 // runs on the Vita (source/vita/main.cpp) and on a PC (host/main_host.cpp).
 
 #include "devices.hpp"
+#include "ftp_server.hpp"
 #include <memory>
 #include "remote_server.hpp"
 
@@ -101,6 +102,12 @@ public:
     // The device questions, when the Vita asks them (nullptr otherwise).
     std::shared_ptr<devices::Gate> gate() const { return config_.gate; }
 
+    // The FTP server (port 1337), off until asked for.
+    bool startFtp(const std::vector<net::FtpRoot> &roots, std::string &error);
+    void stopFtp();
+    bool ftpOn() const { return ftp_.running(); }
+    unsigned short ftpPort() const { return ftp_.port(); }
+
     // VPKs the web page asked to install; each is handed over once.
     std::vector<std::string> takeInstallRequests();
 
@@ -119,6 +126,7 @@ private:
 
     Config config_;
     net::Receiver receiver_;
+    net::FtpServer ftp_;
     std::string portNote_;
     pthread_t server_{};
     pthread_t downloader_{};
