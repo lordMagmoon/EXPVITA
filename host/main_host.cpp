@@ -65,6 +65,7 @@ app::Config configFor(unsigned short port, bool screen)
     config.downloads = config.root + "/download/";
     config.stagingFolder = platform::dataFolder() + "/staging";
     config.historyFile = platform::dataFolder() + "/history.tsv";
+    config.queueFile = platform::dataFolder() + "/queue.txt";
     // Only with a screen to answer on: --serve (the smoke test) has none.
     if (screen) {
         config.gate = std::make_shared<devices::Gate>(platform::dataFolder() + "/devices.txt");

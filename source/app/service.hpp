@@ -34,6 +34,9 @@ struct Config {
     std::function<int64_t()> totalSpace; // bytes, -1 when unknown
     // Where the download history is kept between runs; "" keeps none.
     std::string historyFile;
+    // Where the queue is kept, so it goes on after EXP VITA is opened
+    // again; "" keeps none.
+    std::string queueFile;
     // When set, a device asks on the Vita before it can use the files.
     std::shared_ptr<devices::Gate> gate;
 };
@@ -132,6 +135,8 @@ private:
     std::vector<std::string> installRequests_;
 
     void loadHistory();
+    void saveQueue();
+    void loadQueue();
     void saveHistory();
     void remember(const HistoryEntry &entry);
     uint32_t nextId_ = 1;

@@ -32,6 +32,8 @@ public:
     {
     }
     bool cancelRequested() override { return stopping_.load() || cancel_.load(); }
+    // Closing EXP VITA mid-download keeps what arrived: the next start goes on from there.
+    bool keepPartialOnCancel() override { return stopping_.load() && !cancel_.load(); }
     void onProgress(uint64_t received, uint64_t total) override
     {
         report_(received, total);
@@ -53,6 +55,7 @@ bool Service::start(const Config &config, std::string &error)
     config_ = config;
     stopping_ = false;
     loadHistory();
+    loadQueue();
     fs::makeDirectories(config_.downloads);
     if (!config_.stagingFolder.empty()) {
         fs::makeDirectories(config_.stagingFolder);
@@ -206,6 +209,7 @@ void Service::serve()
         for (const std::string &link : received.links) {
             links_.push_back(link);
         }
+        saveQueue();
         for (const std::string &path : received.install) {
             installRequests_.push_back(path);
         }
@@ -221,6 +225,8 @@ void Service::downloadAll()
             if (!links_.empty()) {
                 link = links_.front();
                 links_.pop_front();
+                // Still saved as the first of the queue until it ends.
+                downloading_ = link;
             }
         }
         if (link.empty()) {
@@ -257,6 +263,11 @@ void Service::downloadAll()
             });
         });
         const net::Result result = net::download(request, progress);
+        if (stopping_ && !cancelCurrent_) {
+            // EXP VITA is closing: the link stays first in the saved queue
+            // and its partial file is kept, for the next start.
+            break;
+        }
 
         HistoryEntry entry;
         entry.url = link;
@@ -297,6 +308,7 @@ void Service::downloadAll()
         std::lock_guard<std::mutex> lock(mutex_);
         downloading_.clear();
         downloadingId_ = 0;
+        saveQueue();
     }
 }
 
@@ -338,6 +350,34 @@ void Service::enqueue(const std::string &url)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     links_.push_back(url);
+    saveQueue();
+}
+
+// The link downloading now and the waiting ones, one per line (mutex_ held).
+void Service::saveQueue()
+{
+    if (config_.queueFile.empty()) return;
+    std::string text;
+    if (!downloading_.empty()) text += downloading_ + "\n";
+    for (const std::string &link : links_) text += link + "\n";
+    if (text.empty()) {
+        fs::removeFile(config_.queueFile);
+    } else {
+        fs::writeFile(config_.queueFile, text);
+    }
+}
+
+void Service::loadQueue()
+{
+    std::string text;
+    if (config_.queueFile.empty() || !fs::readFile(config_.queueFile, text)) return;
+    std::istringstream lines(text);
+    std::string line;
+    std::lock_guard<std::mutex> lock(mutex_);
+    while (std::getline(lines, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.compare(0, 7, "http://") == 0 || line.compare(0, 8, "https://") == 0) links_.push_back(line);
+    }
 }
 
 void Service::cancelCurrent() { cancelCurrent_ = true; }
