@@ -331,7 +331,7 @@ bool inspect(const std::string &vpkPath, const std::string &scratch, Info &info,
     return ok;
 }
 
-bool install(const std::string &vpkPath, const std::string &workFolder,
+bool prepare(const std::string &vpkPath, const std::string &workFolder,
              Info &info, Progress &progress, std::string &error)
 {
     emptyFolder(workFolder);
@@ -374,7 +374,15 @@ bool install(const std::string &vpkPath, const std::string &workFolder,
         emptyFolder(workFolder);
         return false;
     }
+    return true;
+}
 
+bool install(const std::string &vpkPath, const std::string &workFolder,
+             Info &info, Progress &progress, std::string &error)
+{
+    if (!prepare(vpkPath, workFolder, info, progress, error)) {
+        return false;
+    }
     if (progress.report) {
         progress.report("install", 0, 0);
     }

@@ -9,6 +9,7 @@
 #include "shellplugin.hpp"
 #include "psp.hpp"
 #include "store.hpp"
+#include "update.hpp"
 #include "file_ops.hpp"
 #include "fs_util.hpp"
 #include "library.hpp"
@@ -482,6 +483,23 @@ int main(int argc, char **argv)
                   apps.size() == 1 && apps[0].author == "Autor" && apps[0].size == 123 &&
                   apps[0].downloads == 45 && apps[0].icon == "abc.png",
               "loja: campos do VitaHomebrewDB lidos");
+    }
+
+    // Atualização: a resposta do GitHub, comparação de versões e APP_VER.
+    {
+        const std::string json = R"({"url":"x","tag_name":"v0.5.2","name":"EXP VITA 0.5.2",
+          "assets":[{"name":"notas.txt","browser_download_url":"https://github.com/lordMagmoon/EXPVITA/releases/download/v0.5.2/notas.txt"},
+                    {"name":"EXPVITA.vpk","browser_download_url":"https://github.com/lordMagmoon/EXPVITA/releases/download/v0.5.2/EXPVITA.vpk"}]})";
+        update::Release release;
+        check(update::parse(json, release) && release.version == "0.5.2" &&
+                  release.vpkUrl == "https://github.com/lordMagmoon/EXPVITA/releases/download/v0.5.2/EXPVITA.vpk",
+              "atualização: versão e link do EXPVITA.vpk lidos da resposta do GitHub");
+        check(!update::parse(R"({"tag_name":"v0.5.2","assets":[]})", release), "atualização: sem VPK, não oferece");
+        check(update::newer("0.5.0", "0.4.1") && update::newer("v0.4.10", "0.4.9") &&
+                  !update::newer("0.4.1", "0.4.1") && !update::newer("0.3.9", "0.4.0"),
+              "atualização: comparação de versões");
+        check(update::appVer("0.4.1") == "00.41" && update::appVer("1.2.3") == "01.23",
+              "atualização: APP_VER do atualizador igual ao do VPK");
     }
 
     // Um eboot.bin de port grande: lido em pedaços, sem caber na memória, e

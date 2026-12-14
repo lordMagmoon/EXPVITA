@@ -88,7 +88,7 @@ vita_create_self(${PROJECT_NAME}.self ${PROJECT_NAME} UNSAFE)
 # LiveArea in sce_sys/.
 file(GLOB_RECURSE ASSET_FILES RELATIVE ${CMAKE_SOURCE_DIR}
   assets/icons/*.png assets/fonts/* assets/brand/* assets/icons/LICENSE
-  assets/plugin/*.suprx) # built from plugin/ first (see .github/workflows/build.yml)
+  assets/plugin/*.suprx assets/updater/*.vpk) # built from plugin/ and updater/ first (see .github/workflows/build.yml)
 set(VPK_FILES)
 foreach(asset ${ASSET_FILES})
   list(APPEND VPK_FILES FILE ${asset} ${asset})

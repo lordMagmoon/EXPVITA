@@ -35,6 +35,12 @@ struct Progress {
     const std::atomic<bool> *cancel = nullptr;
 };
 
+// Unpacks vpkPath into workFolder (emptied first) and writes head.bin: the
+// folder is then ready for the system's installer (EXP VITA's updater
+// installs it while EXP VITA is closed).
+bool prepare(const std::string &vpkPath, const std::string &workFolder,
+             Info &info, Progress &progress, std::string &error);
+
 // Unpacks vpkPath into workFolder (emptied first), writes head.bin and asks
 // the system to install it. The work folder is emptied again at the end,
 // installed or not.

@@ -23,11 +23,19 @@ jobs:
           cmake -S plugin -B build-plugin -DCMAKE_BUILD_TYPE=Release
           cmake --build build-plugin
           mkdir -p assets/plugin && cp build-plugin/expvita_ps.suprx assets/plugin/
+      # The updater app (EXPV00002) also ships inside EXP VITA, which
+      # installs it the first time an update needs it.
+      - name: Updater app
+        run: |
+          cmake -S updater -B build-updater -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-updater
+          mkdir -p assets/updater && cp build-updater/EXPVITAUPD.vpk assets/updater/
       - name: Build
         run: |
           cmake -B build-vita -DCMAKE_BUILD_TYPE=Release
           cmake --build build-vita -j"$(nproc)"
           cmake -E tar tf build-vita/EXPVITA.vpk | grep -q "assets/plugin/expvita_ps.suprx"
+          cmake -E tar tf build-vita/EXPVITA.vpk | grep -q "assets/updater/EXPVITAUPD.vpk"
       - uses: actions/upload-artifact@v4
         with:
           name: EXPVITA-vpk

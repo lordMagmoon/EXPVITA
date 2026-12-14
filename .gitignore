@@ -6,3 +6,4 @@ build-vita/
 *.elf
 __pycache__/
 assets/plugin/
+assets/updater/

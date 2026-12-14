@@ -20,6 +20,10 @@
 | **Auto Organizar** | Encontra VPKs, compactados e mídia soltos na raiz do `ux0:` (nunca arquivos de texto/configuração), pastas vazias **só dentro de `ux0:/download` e `ux0:/vpk`** (nunca na raiz nem em `ux0:data`), e **apps sem os dados**: lê o `eboot.bin` de cada app instalado, descobre que pasta `ux0:data/...` ele usa e avisa se ela falta ou está vazia. Para **homebrews**, ✕ na linha (ou △ → Buscar dados no GitHub) procura o pacote de dados no catálogo [NeoVitaDB](https://github.com/robin994/NeoVitaDB-Catalog) (sucessor do VitaDB) e baixa do GitHub do próprio autor, depois de você confirmar. **Ports nunca**: os arquivos deles são do jogo original, e só você pode fornecer. Nada muda sem você confirmar, tudo fica registrado em `ux0:data/EXPVITA/organize_log.txt` e △ → **Desfazer a última organização** põe de volta. |
 | **Ajustes** | Idioma, arquivos ocultos, ordenação, aviso de instalação, **papel de parede** (em Arquivos, △ numa imagem PNG/JPG/BMP → Usar como papel de parede) e **Abrir ao ligar o Vita**. |
 
+### Atualizações
+
+Em **Sobre**, ✕ procura atualização (e o EXP VITA olha sozinho uma vez por dia). Quando sai versão nova em [Releases](https://github.com/lordMagmoon/EXPVITA/releases), ✕ **Atualizar**: o EXP VITA baixa e prepara a versão nova, fecha, e o **EXP VITA Updater** (um app pequeno que vem dentro dele e é instalado na primeira vez) instala e abre o EXP VITA de novo. Um app não consegue se reinstalar enquanto está aberto — por isso o atualizador separado, como no VitaOS.
+
 ### Toque
 
 A tela da frente funciona em todo o app: um toque num item faz o mesmo que levar o foco até ele e apertar ✕ (em Jogos, o primeiro toque escolhe o jogo e o segundo abre, para não fechar o app sem querer). Os atalhos da barra de baixo (○ Voltar, △ Opções…) também respondem ao toque, e arrastar o dedo rola listas e grades.
@@ -39,7 +43,7 @@ Interface no estilo PS4/PS5, em português ou inglês conforme o idioma do Vita.
 
 ## Instalação
 
-1. Baixe o `EXPVITA.vpk` em [Releases](https://github.com/lordMagmoon/VitaDL/releases), ou na aba **Actions** → último build → artefato *EXPVITA-vpk*.
+1. Baixe o `EXPVITA.vpk` em [Releases](https://github.com/lordMagmoon/EXPVITA/releases), ou na aba **Actions** → último build → artefato *EXPVITA-vpk*.
 2. Instale com o VitaShell. Ele avisa que o app pede acesso estendido: o EXP VITA precisa disso para instalar VPKs e acessar as outras partições, como o próprio VitaShell.
 3. Em **Configurações → HENkaku Settings**, deixe **"Enable Unsafe Homebrew"** ligado (necessário para instalar VPKs).
 

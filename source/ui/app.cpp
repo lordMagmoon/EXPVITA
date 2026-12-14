@@ -5,11 +5,13 @@
 #include "catalog.hpp"
 #include "shellplugin.hpp"
 #include "store.hpp"
+#include "update.hpp"
 #include "http.hpp"
 #include "covers.hpp"
 #include "file_ops.hpp"
 #include "fs_util.hpp"
 #include "library.hpp"
+#include "sfo.hpp"
 #include "psp.hpp"
 #include "organize.hpp"
 #include "platform.hpp"
@@ -603,6 +605,16 @@ struct App::State {
     std::vector<int> storeView;
     bool storeViewDirty = true;
 
+    // Updates: GitHub is asked on a thread of its own.
+    enum class UpdateState { Idle, Checking, UpToDate, Available, Failed };
+    UpdateState updateState = UpdateState::Idle;
+    update::Release updateRelease, updateResult;
+    std::string updateError, updateErrorResult;
+    bool updateFound = false, updateDone = false, updateQuiet = true;
+    std::mutex updateMutex;
+    pthread_t updateThread{};
+    bool updateThreadStarted = false;
+
     // Games: the library is read on a thread of its own.
     std::vector<library::System> systems;
     bool libraryScanned = false;
@@ -635,6 +647,10 @@ struct App::State {
         for (const Font font : {Huge, Title, Heading, Body, BodyStrong, Small, SmallStrong, Tiny}) {
             g.warmUp(font, letters);
         }
+        // How the last update went (the updater writes it), and at most once
+        // a day, a quiet look for a newer EXP VITA.
+        afterUpdate();
+        checkForUpdate(true);
         // A config swap a power cut interrupted is finished or undone.
         shellplugin::recover(pluginPlaces());
         // The memory cards the Files tile shows, read once now.
@@ -657,6 +673,9 @@ struct App::State {
         }
         if (storeThreadStarted) {
             pthread_join(storeThread, nullptr);
+        }
+        if (updateThreadStarted) {
+            pthread_join(updateThread, nullptr);
         }
     }
 
@@ -4117,6 +4136,22 @@ struct App::State {
         const float x = 452;
         g.text("EXP VITA", x, y, Title, pal::Text);
         g.text(std::string(L("Version ", "Versão ")) + EXPVITA_VERSION, x, y + 42, Body, pal::Muted);
+        takeUpdate();
+        std::string status;
+        Color statusColor = pal::Muted;
+        switch (updateState) {
+        case UpdateState::Checking: status = L("Looking for updates…", "Procurando atualização…"); break;
+        case UpdateState::UpToDate: status = L("Up to date", "Atualizado"); statusColor = pal::Good; break;
+        case UpdateState::Available:
+            status = std::string(L("Version ", "Versão ")) + updateRelease.version + L(" is out", " disponível");
+            statusColor = pal::Warn;
+            break;
+        case UpdateState::Failed: status = L("Could not look for updates", "Não deu para procurar atualização"); break;
+        default: break;
+        }
+        if (!status.empty()) {
+            g.text(status, x + 180, y + 44, Small, statusColor);
+        }
         y += 86;
         const char *credits[][2] = {
             {"Web page, server and download engine from 3dsDL by ankushKun (GPLv3).",
@@ -4127,13 +4162,228 @@ struct App::State {
              "generator (MIT).",
              "VitaSDK, SDL2, libcurl, libarchive, Inter (OFL), ícones Lucide (ISC), QR Code "
              "generator (MIT)."},
-            {"Free software under the GPLv3: github.com/lordMagmoon/VitaDL",
-             "Software livre sob a GPLv3: github.com/lordMagmoon/VitaDL"},
+            {"Shell plugin, PSP reader and updater adapted from VitaOS by Mitchell Vizensky "
+             "(GPLv3). Store: VitaHomebrewDB (MIT). Covers and PSP launcher: RetroFlow.",
+             "Plugin, leitor de PSP e atualizador adaptados do VitaOS, de Mitchell Vizensky "
+             "(GPLv3). Loja: VitaHomebrewDB (MIT). Capas e lançador de PSP: RetroFlow."},
+            {"Free software under the GPLv3: github.com/lordMagmoon/EXPVITA",
+             "Software livre sob a GPLv3: github.com/lordMagmoon/EXPVITA"},
         };
         for (const auto &line : credits) {
             y += g.paragraph(L(line[0], line[1]), x, y, Small, pal::Muted, 470, 4) + 12;
         }
-        drawHints({{backButton(), L("Back", "Voltar")}});
+        drawHints({{confirmButton(), updateState == UpdateState::Available
+                                         ? L("Update", "Atualizar")
+                                         : L("Look for updates", "Procurar atualização")},
+                   {backButton(), L("Back", "Voltar")}});
+    }
+
+    // ------------------------------------------------------------ updates
+
+    static std::string updateFolder() { return platform::dataFolder() + "/update"; }
+
+    static void *updateLoop(void *self)
+    {
+        State &state = *static_cast<State *>(self);
+        std::string json, error;
+        update::Release release;
+        bool found = false;
+        if (http::getToString(update::LatestApi, json, state.service.caFile(), 1u << 20, error)) {
+            found = update::parse(json, release);
+            if (!found) error = "release";
+        } else if (error == "HTTP 404") {
+            error.clear(); // nothing published yet: up to date
+        }
+        std::lock_guard<std::mutex> lock(state.updateMutex);
+        state.updateResult = release;
+        state.updateErrorResult = error;
+        state.updateFound = found;
+        state.updateDone = true;
+        return nullptr;
+    }
+
+    // quiet: the daily look at start, which says something only when there
+    // is a newer version; otherwise the person asked, in About.
+    void checkForUpdate(bool quiet)
+    {
+        if (updateState == UpdateState::Checking) return;
+        const std::string stamp = platform::dataFolder() + "/update_check.txt";
+        const long long now = static_cast<long long>(std::time(nullptr));
+        if (quiet) {
+            std::string last;
+            if (ip.empty() || (fs::readFile(stamp, last) && now - std::atoll(last.c_str()) < 24 * 3600)) {
+                return;
+            }
+        }
+        fs::makeDirectories(platform::dataFolder());
+        fs::writeFile(stamp, std::to_string(now));
+        if (updateThreadStarted) {
+            pthread_join(updateThread, nullptr);
+            updateThreadStarted = false;
+        }
+        updateQuiet = quiet;
+        updateDone = false;
+        updateState = UpdateState::Checking;
+        pthread_attr_t attributes;
+        pthread_attr_init(&attributes);
+        pthread_attr_setstacksize(&attributes, 256 * 1024);
+        updateThreadStarted = pthread_create(&updateThread, &attributes, updateLoop, this) == 0;
+        pthread_attr_destroy(&attributes);
+        if (!updateThreadStarted) updateState = UpdateState::Failed;
+    }
+
+    void takeUpdate()
+    {
+        if (updateState != UpdateState::Checking) return;
+        std::lock_guard<std::mutex> lock(updateMutex);
+        if (!updateDone) return;
+        updateRelease = updateResult;
+        updateError = updateErrorResult;
+        if (updateFound && update::newer(updateRelease.version, EXPVITA_VERSION)) {
+            updateState = UpdateState::Available;
+            say(std::string("EXP VITA ") + updateRelease.version +
+                L(" is out: About → Update.", " disponível: Sobre → Atualizar."));
+        } else if (!updateError.empty()) {
+            updateState = UpdateState::Failed;
+            if (!updateQuiet) {
+                tell(L("Updates", "Atualizações"),
+                     L("GitHub could not be reached. Check the Wi-Fi and try again. (",
+                       "Não deu para acessar o GitHub. Confira o Wi-Fi e tente de novo. (") +
+                         updateError + ")",
+                     false);
+            }
+        } else {
+            updateState = UpdateState::UpToDate;
+            if (!updateQuiet) say(L("EXP VITA is up to date.", "O EXP VITA está atualizado."));
+        }
+    }
+
+    void afterUpdate()
+    {
+        const std::string result = updateFolder() + "/result.txt";
+        std::string text;
+        if (!fs::readFile(result, text)) return;
+        fs::removeFile(result);
+        fs::removeFile(updateFolder() + "/EXPVITA.vpk");
+        if (text.rfind("ok", 0) == 0) {
+            say(std::string(L("Updated to EXP VITA ", "Atualizado para o EXP VITA ")) + EXPVITA_VERSION + ".");
+        } else if (text.rfind("nada", 0) != 0) {
+            tell(L("The update was not installed", "A atualização não foi instalada"),
+                 text + L("\n\nYou can install the new EXPVITA.vpk from VitaShell.",
+                          "\n\nVocê pode instalar o EXPVITA.vpk novo pelo VitaShell."),
+                 false);
+        }
+    }
+
+    // The updater travels inside EXP VITA; it is installed (or brought up to
+    // date) the first time it is needed. EXP VITA may install it: it is
+    // another app.
+    bool ensureUpdater(std::string &error)
+    {
+        const std::string bundled = platform::asset("updater/EXPVITAUPD.vpk");
+        if (!fs::fileExists(bundled)) {
+            error = L("This EXP VITA has no updater inside.", "Este EXP VITA não tem o atualizador dentro.");
+            return false;
+        }
+        sfo::Values values;
+        std::string sfoError;
+        if (platform::appInstalled(update::UpdaterTitleId) &&
+            sfo::read(platform::mainRoot() + "/app/" + update::UpdaterTitleId + "/sce_sys/param.sfo",
+                      values, sfoError) &&
+            values.get("APP_VER") == update::appVer(EXPVITA_VERSION)) {
+            return true;
+        }
+        vpk::Info info;
+        vpk::Progress progress;
+        return vpk::install(bundled, platform::mainRoot() + "/data/pkg", info, progress, error);
+    }
+
+    void startUpdate()
+    {
+        const update::Release release = updateRelease;
+        const std::string folder = updateFolder();
+        const std::string caFile = service.caFile();
+        auto ready = std::make_shared<bool>(false);
+        run(L("Downloading EXP VITA ", "Baixando o EXP VITA ") + release.version,
+            [release, folder, caFile, ready](Job &job) {
+                fs::makeDirectories(folder);
+                const std::string file = folder + "/EXPVITA.vpk";
+                std::string error;
+                if (!http::getToFile(release.vpkUrl, file, caFile, job.cancel,
+                                     [&job](uint64_t done, uint64_t total) {
+                                         platform::keepAwake();
+                                         job.progress(done, total, "EXPVITA.vpk");
+                                     },
+                                     error)) {
+                    job.message = job.cancel ? L("Stopped.", "Interrompido.") : error;
+                    return;
+                }
+                // Unpacked and checked here; the updater only installs it.
+                vpk::Info info;
+                vpk::Progress progress;
+                progress.cancel = &job.cancel;
+                progress.report = [&job](const std::string &, uint64_t done, uint64_t total) {
+                    job.progress(done, total, L("Preparing", "Preparando"));
+                };
+                if (!vpk::prepare(file, folder + "/pkg", info, progress, error)) {
+                    job.message = error;
+                    return;
+                }
+                if (info.titleId != "EXPV00001") {
+                    job.message = L("The download is not EXP VITA.", "O arquivo baixado não é o EXP VITA.");
+                    return;
+                }
+                *ready = true;
+                job.ok = true;
+            },
+            [this, release, ready](Job &job) {
+                if (!job.ok || !*ready) {
+                    tell(L("Not updated", "Não atualizado"), job.message, false);
+                    return;
+                }
+                std::string error;
+                if (!ensureUpdater(error)) {
+                    tell(L("Not updated", "Não atualizado"),
+                         error + L("\n\nThe new version is ready in ux0:data/EXPVITA/update: install "
+                                   "EXPVITA.vpk from VitaShell.",
+                                   "\n\nA versão nova está pronta em ux0:data/EXPVITA/update: instale "
+                                   "o EXPVITA.vpk pelo VitaShell."),
+                         false);
+                    return;
+                }
+                if (!platform::launchUri(std::string("psgm:play?titleid=") + update::UpdaterTitleId, error)) {
+                    tell(L("Not updated", "Não atualizado"), error, false);
+                    return;
+                }
+                quit = true; // the updater waits for EXP VITA to close
+            });
+    }
+
+    void aboutInput()
+    {
+        takeUpdate();
+        if (pressed(backButton())) {
+            screen = Screen::Home;
+            return;
+        }
+        if (pressed(confirmButton())) {
+            if (updateState == UpdateState::Available) {
+                ask(L("Update EXP VITA?", "Atualizar o EXP VITA?"),
+                    std::string(L("From ", "Da versão ")) + EXPVITA_VERSION + L(" to ", " para a ") +
+                        updateRelease.version +
+                        L(". EXP VITA downloads it, closes, and the EXP VITA Updater installs it and "
+                          "opens EXP VITA again. Your settings stay.",
+                          ". O EXP VITA baixa, fecha, e o EXP VITA Updater instala e abre o EXP VITA "
+                          "de novo. Seus ajustes continuam."),
+                    {L("Update", "Atualizar"), L("Cancel", "Cancelar")},
+                    [this](int choice) {
+                        if (choice == 0) startUpdate();
+                    },
+                    "download");
+            } else {
+                checkForUpdate(false);
+            }
+        }
     }
 
     // ------------------------------------------------------------ overlays
@@ -4387,9 +4637,7 @@ struct App::State {
             case Screen::Install: installInput(); break;
             case Screen::Organize: organizeInput(); break;
             case Screen::Settings: settingsInput(); break;
-            case Screen::About:
-                if (pressed(backButton())) screen = Screen::Home;
-                break;
+            case Screen::About: aboutInput(); break;
             }
         }
 
