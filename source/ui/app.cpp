@@ -4,6 +4,7 @@
 #include "autoboot.hpp"
 #include "catalog.hpp"
 #include "alive.hpp"
+#include "audio.hpp"
 #include "collections.hpp"
 #include "requirements.hpp"
 #include "saves.hpp"
@@ -474,7 +475,7 @@ struct Toast {
     double until = 0;
 };
 
-enum class Screen { Home, Games, GameInfo, Viewer, Store, Files, Downloads, Receive, Install, Organize, Settings, About };
+enum class Screen { Home, Games, GameInfo, Viewer, Player, Store, Files, Downloads, Receive, Install, Organize, Settings, About };
 
 struct Tile {
     Screen screen;
@@ -515,7 +516,7 @@ constexpr int TileCount = sizeof(Tiles) / sizeof(Tiles[0]);
 
 const Tile &tileOf(Screen screen)
 {
-    if (screen == Screen::Viewer) screen = Screen::Files;
+    if (screen == Screen::Viewer || screen == Screen::Player) screen = Screen::Files;
     for (const Tile &tile : Tiles) {
         if (tile.screen == screen) {
             return tile;
@@ -1143,6 +1144,8 @@ struct App::State {
             installVpk(path);
         } else if (isArchive(entry.name)) {
             extract(path);
+        } else if (audio::isAudio(entry.name)) {
+            playFolder(path);
         } else if (isPicture(entry.name)) {
             openViewer(path, ViewMode::Image);
         } else if (isTextFile(entry.name)) {
@@ -1991,6 +1994,17 @@ struct App::State {
         x -= g.text(online ? ip : L("No Wi-Fi", "Sem Wi-Fi"), x, 19, Small,
                     online ? pal::Muted : pal::Bad, Align::Right);
         g.icon("wifi", x - 26, 17, 20, online ? pal::Muted : pal::Bad);
+        if (player.active() && screen != Screen::Player) {
+            // Music on: a note that opens the player.
+            const float mx = x - 26 - 30 - 40;
+            g.icon("file-music", mx, 17, 20, player.paused() ? pal::Muted : pal::Accent);
+            hit(mx - 10, 6, 44, 44, [this] {
+                playerFrom = screen;
+                screen = Screen::Player;
+            });
+            x = mx + 26 + 30;
+            x -= 44;
+        }
         app::Activity active;
         if (service.current(active) && active.total > 0) {
             const int pct = static_cast<int>(active.done * 100 / active.total);
@@ -2125,6 +2139,110 @@ struct App::State {
             "wifi");
     }
 
+    // ------------------------------------------------------------ player
+
+    static std::string clockOf(double seconds)
+    {
+        if (seconds < 0) return "--:--";
+        const int total = static_cast<int>(seconds);
+        char text[16];
+        if (total >= 3600) {
+            std::snprintf(text, sizeof text, "%d:%02d:%02d", total / 3600, total / 60 % 60, total % 60);
+        } else {
+            std::snprintf(text, sizeof text, "%d:%02d", total / 60, total % 60);
+        }
+        return text;
+    }
+
+    // The audio files of the folder, from this one on.
+    void playFolder(const std::string &path)
+    {
+        std::vector<std::string> list;
+        int index = 0;
+        const std::string folder = parentOf(path);
+        for (const fs::Entry &e : entries) {
+            if (e.folder || !audio::isAudio(e.name)) continue;
+            const std::string file = join(folder, e.name);
+            if (file == path) index = static_cast<int>(list.size());
+            list.push_back(file);
+        }
+        if (list.empty()) list.push_back(path);
+        std::string error;
+        if (!player.play(list, index, error)) {
+            tell(baseName(path), std::string(L("It could not be played. ", "Não deu para tocar. ")) + error, false);
+            return;
+        }
+        playerFrom = screen == Screen::Player ? playerFrom : screen;
+        screen = Screen::Player;
+    }
+
+    void playerInput()
+    {
+        if (pressed(backButton())) {
+            screen = playerFrom;
+            return;
+        }
+        if (pressed(confirmButton())) player.toggle();
+        if (pressed(Button::R)) player.next();
+        if (pressed(Button::L)) player.previous();
+        if (repeated(Button::Right)) player.seek(10);
+        if (repeated(Button::Left)) player.seek(-10);
+        if (pressed(Button::Triangle)) {
+            player.stop();
+            screen = playerFrom;
+        }
+    }
+
+    void drawPlayer()
+    {
+        drawTopBar(L("Music", "Música"));
+        const std::string path = player.current();
+        if (!player.active()) {
+            g.icon("file-music", 44, 120, 48, pal::Faint);
+            g.paragraph(L("Nothing playing. In Files, choose an MP3, FLAC, WAV or OGG file.",
+                          "Nada tocando. Em Arquivos, escolha um arquivo MP3, FLAC, WAV ou OGG."),
+                        110, 124, Body, pal::Muted, 760, 3);
+            drawHints({{backButton(), L("Back", "Voltar")}});
+            return;
+        }
+        // A big disc on the left, the track on the right.
+        const float art = 260, ax = 70, ay = 110;
+        g.glow(ax, ay, art, art, 40, pal::Accent, 18);
+        g.round(ax, ay, art, art, 40, rgb(255, 255, 255, 26));
+        g.icon("file-music", ax + art / 2 - 60, ay + art / 2 - 60, 120, player.paused() ? pal::Muted : pal::Text);
+        const float tx = 380, tw = 520;
+        float ty = 130;
+        ty += g.paragraph(stemOf(baseName(path)), tx, ty, Title, pal::Text, static_cast<int>(tw), 2, 1.1f) + 10;
+        g.text(baseName(parentOf(path)), tx, ty, Body, pal::Muted, Align::Left, static_cast<int>(tw));
+        ty += 30;
+        g.text(std::to_string(player.index() + 1) + " / " + std::to_string(player.count()), tx, ty, Small, pal::Faint);
+        const double at = player.position(), length = player.duration();
+        const float barY = 330;
+        g.bar(tx, barY, tw, 8, length > 0 ? static_cast<float>(at / length) : 0.0f, rgb(255, 255, 255, 30), pal::Accent);
+        g.text(clockOf(at), tx, barY + 16, SmallStrong, pal::Text);
+        g.text(clockOf(length), tx + tw, barY + 16, Small, pal::Muted, Align::Right);
+        // Buttons, also for touch.
+        float bx = tx;
+        const struct {
+            const char *icon;
+            uint32_t button;
+        } controls[] = {{"skip-back", Button::L}, {player.paused() ? "play" : "pause", 0}, {"skip-forward", Button::R}};
+        for (const auto &c : controls) {
+            const bool main = c.button == 0;
+            const float size = main ? 64 : 52;
+            const float by = 400 + (64 - size) / 2;
+            g.round(bx, by, size, size, size / 2, main ? rgb(255, 255, 255) : rgb(255, 255, 255, 30));
+            g.icon(c.icon, bx + size / 2 - 14, by + size / 2 - 14, 28, main ? rgb(10, 20, 40) : pal::Text);
+            const uint32_t button = main ? confirmButton() : c.button;
+            hit(bx, by, size, size, [this, button] { inject(button); });
+            bx += size + 22;
+        }
+        drawHints({{confirmButton(), player.paused() ? L("Play", "Tocar") : L("Pause", "Pausar")},
+                   {Button::R, L("Next", "Próxima")},
+                   {Button::Triangle, L("Stop", "Parar")},
+                   {backButton(), L("Back (keeps playing)", "Voltar (continua tocando)")}});
+    }
+
     // ------------------------------------------------------------ viewers
     //
     // From Files: pictures (zoom, turn, the folder's other pictures on L/R),
@@ -2154,6 +2272,8 @@ struct App::State {
         uint64_t windowStart = UINT64_MAX;
     };
     Viewer viewer;
+    audio::Player player;
+    Screen playerFrom = Screen::Files;
 
     static constexpr size_t TextLimit = 1u << 20; // 1 MB of text is shown
     static constexpr int HexRows = 20;
@@ -6123,6 +6243,7 @@ struct App::State {
         takeInspected();
         takeVpkScan();
         takeStore(); // the catalogs read at start, for the Ports tab
+        player.update();
         if (screen != lastScreen) {
             // Back home: the VPK count may have changed while away.
             if (screen == Screen::Home) {
@@ -6161,6 +6282,7 @@ struct App::State {
             case Screen::Games: gamesInput(); break;
             case Screen::GameInfo: detailInput(); break;
             case Screen::Viewer: viewerInput(); break;
+            case Screen::Player: playerInput(); break;
             case Screen::Store: storeInput(); break;
             case Screen::Files: filesInput(); break;
             case Screen::Downloads: downloadsInput(); break;
@@ -6180,6 +6302,7 @@ struct App::State {
         case Screen::Games: drawGames(); break;
         case Screen::GameInfo: drawGameInfo(); break;
         case Screen::Viewer: drawViewer(); break;
+        case Screen::Player: drawPlayer(); break;
         case Screen::Store: drawStore(); break;
         case Screen::Files: drawFiles(); break;
         case Screen::Downloads: drawDownloads(); break;

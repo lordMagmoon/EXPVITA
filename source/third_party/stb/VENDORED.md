@@ -25,3 +25,6 @@ Carry all of them over when updating, unless upstream has fixed them.
 It is public domain, or MIT at your choice (see the end of the file). 3dsDL
 uses it to show PNG, JPEG, BMP, GIF and TGA pictures in Files, and only
 compiles it in `source/core/picture.cpp`.
+
+stb_vorbis.c v1.25 from https://github.com/nothings/stb (Sean Barrett), public
+domain or MIT (see the end of the file). Unchanged. Used by source/app/audio.cpp.

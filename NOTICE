@@ -46,6 +46,10 @@ No endorsement by PSVitaAlive, its contributors or the homebrew authors.
 VitaGrafix and PSVshell (Electry) — EXP VITA writes their per-game settings
 files in their own formats (config.txt sections; the 40-byte profile).
 Apollo Save Tool (bucanero) — opened from the Saves tab when installed.
-Lucide icons (ISC) — star, layout-grid, gauge, save, clock, cpu, list-plus.
+Lucide icons (ISC) — star, layout-grid, gauge, save, clock, cpu, list-plus,
+pause, skip-back, skip-forward.
+dr_mp3, dr_flac, dr_wav (David Reid, public domain or MIT-0) and stb_vorbis
+(Sean Barrett, public domain or MIT) — the audio player's decoders
+(source/third_party).
 RetroFlow (jimbob4000) — its Adrenaline launcher (RETROLNCR) starts PSP/PS1
 games; EXP VITA writes its boot.bin the way RetroFlow does.
